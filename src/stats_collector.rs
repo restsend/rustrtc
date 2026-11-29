@@ -276,10 +276,16 @@ impl Default for LocalOutboundStats {
 }
 
 #[derive(Default)]
+struct InboundStreams {
+    streams: BTreeMap<u32, LocalInboundStats>,
+    last_audio: Option<u32>,
+}
+
+#[derive(Default)]
 pub struct StatsCollector {
     remote_inbound: Mutex<BTreeMap<u32, RemoteInboundStats>>,
     remote_outbound: Mutex<BTreeMap<u32, RemoteOutboundStats>>,
-    local_inbound: Mutex<BTreeMap<u32, LocalInboundStats>>,
+    local_inbound: Mutex<InboundStreams>,
     local_outbound: Mutex<BTreeMap<u32, LocalOutboundStats>>,
     /// Maps compact NTP → send time for outgoing Sender Reports, used to compute
     /// round-trip time from the LSR/DLSR fields of incoming Receiver Reports.
@@ -383,7 +389,7 @@ impl StatsCollector {
         let remote = self.remote_outbound.lock();
         let mut inbound = self.local_inbound.lock();
         let mut blocks = Vec::new();
-        for (ssrc, stats) in inbound.iter_mut() {
+        for (ssrc, stats) in inbound.streams.iter_mut() {
             if !stats.initialized || stats.packets_received == 0 {
                 continue;
             }
@@ -451,21 +457,47 @@ impl StatsCollector {
         }
     }
 
-    pub(crate) fn observe_packet(&self, packet: &RtpPacket, clock_rate: u32) -> Option<RtcpPacket> {
-        if self.observe_packet_for_report(packet, clock_rate) {
+    pub(crate) fn inbound_audio_stats(&self) -> Option<crate::stats::InboundAudioStats> {
+        let inbound = self.local_inbound.lock();
+        let ssrc = inbound.last_audio?;
+        let stats = inbound.streams.get(&ssrc)?;
+        Some(crate::stats::InboundAudioStats {
+            ssrc,
+            packets_received: stats.packets_received,
+            packets_lost: stats.packets_lost(),
+            jitter: stats.jitter,
+            clock_rate: stats.clock_rate,
+        })
+    }
+
+    pub(crate) fn observe_packet(
+        &self,
+        packet: &RtpPacket,
+        clock_rate: u32,
+        audio: bool,
+    ) -> Option<RtcpPacket> {
+        if self.observe_packet_for_report(packet, clock_rate, audio) {
             self.receiver_report()
         } else {
             None
         }
     }
 
-    pub(crate) fn observe_packet_for_report(&self, packet: &RtpPacket, clock_rate: u32) -> bool {
+    pub(crate) fn observe_packet_for_report(
+        &self,
+        packet: &RtpPacket,
+        clock_rate: u32,
+        audio: bool,
+    ) -> bool {
         let size = Self::packet_size(packet);
         let now = Instant::now();
         {
             let mut inbound = self.local_inbound.lock();
-            evict_stale_ssrcs(&mut inbound, |v| v.last_seen);
-            let stats = inbound.entry(packet.header.ssrc).or_default();
+            evict_stale_ssrcs(&mut inbound.streams, |v| v.last_seen);
+            if audio && inbound.last_audio != Some(packet.header.ssrc) {
+                inbound.last_audio = Some(packet.header.ssrc);
+            }
+            let stats = inbound.streams.entry(packet.header.ssrc).or_default();
             stats.bytes_received += size;
             stats.update(
                 packet.header.sequence_number,
@@ -573,8 +605,16 @@ impl RtpReceiverInterceptor for StatsCollector {
         _src_addr: core::net::SocketAddr,
         _local_addr: core::net::SocketAddr,
     ) -> Option<RtcpPacket> {
-        self.observe_packet(packet, 90000)
+        self.observe_packet(packet, 90000, false)
     }
+}
+
+// Full diagnostics may format dozens of reports. Release packet accounting
+// locks after copying their bounded numeric rows, before allocating JSON keys.
+fn copy_stats_rows<T: Clone>(map: &BTreeMap<u32, T>) -> Vec<(u32, T)> {
+    map.iter()
+        .map(|(&ssrc, stats)| (ssrc, stats.clone()))
+        .collect()
 }
 
 impl StatsProvider for StatsCollector {
@@ -582,8 +622,8 @@ impl StatsProvider for StatsCollector {
         let mut entries = Vec::new();
 
         {
-            let inbound = self.remote_inbound.lock();
-            for (ssrc, stats) in inbound.iter() {
+            let rows = copy_stats_rows(&self.remote_inbound.lock());
+            for (ssrc, stats) in rows {
                 let id = StatsId::new(format!("remote-inbound-rtp-{}", ssrc));
                 let mut entry = StatsEntry::new(id, StatsKind::RemoteInboundRtp);
                 entry = entry
@@ -601,8 +641,8 @@ impl StatsProvider for StatsCollector {
         }
 
         {
-            let outbound = self.remote_outbound.lock();
-            for (ssrc, stats) in outbound.iter() {
+            let rows = copy_stats_rows(&self.remote_outbound.lock());
+            for (ssrc, stats) in rows {
                 let id = StatsId::new(format!("remote-outbound-rtp-{}", ssrc));
                 let mut entry = StatsEntry::new(id, StatsKind::RemoteOutboundRtp);
                 entry = entry
@@ -615,8 +655,8 @@ impl StatsProvider for StatsCollector {
         }
 
         {
-            let inbound = self.local_inbound.lock();
-            for (ssrc, stats) in inbound.iter() {
+            let rows = copy_stats_rows(&self.local_inbound.lock().streams);
+            for (ssrc, stats) in rows {
                 let id = StatsId::new(format!("inbound-rtp-{}", ssrc));
                 let mut entry = StatsEntry::new(id, StatsKind::InboundRtp);
                 entry = entry
@@ -631,8 +671,8 @@ impl StatsProvider for StatsCollector {
         }
 
         {
-            let outbound = self.local_outbound.lock();
-            for (ssrc, stats) in outbound.iter() {
+            let rows = copy_stats_rows(&self.local_outbound.lock());
+            for (ssrc, stats) in rows {
                 let id = StatsId::new(format!("outbound-rtp-{}", ssrc));
                 let mut entry = StatsEntry::new(id, StatsKind::OutboundRtp);
                 entry = entry
@@ -717,6 +757,45 @@ mod tests {
         assert_eq!(remote_inbound.values["jitter"], 20);
     }
 
+    #[test]
+    fn audio_snapshot_excludes_video_and_keeps_source_loss_and_clock() {
+        let collector = StatsCollector::new();
+        let observe = |ssrc, seq, rate, audio| {
+            let packet = RtpPacket::new(
+                crate::rtp::RtpHeader::new(96, seq, u32::from(seq) * 160, ssrc),
+                vec![1; 20],
+            );
+            collector.observe_packet(&packet, rate, audio);
+        };
+        observe(1, 1, 90_000, false);
+        assert!(collector.inbound_audio_stats().is_none());
+        observe(100, 4, 8000, true);
+        observe(100, 6, 8000, true);
+        observe(1, 2, 90_000, false);
+        let audio = collector.inbound_audio_stats().unwrap();
+        assert_eq!(
+            (
+                audio.ssrc,
+                audio.packets_received,
+                audio.packets_lost,
+                audio.clock_rate
+            ),
+            (100, 2, 1, 8000)
+        );
+        observe(200, 80, 48_000, true);
+        let next = collector.inbound_audio_stats().unwrap();
+        assert_eq!(
+            (
+                next.ssrc,
+                next.packets_received,
+                next.packets_lost,
+                next.clock_rate
+            ),
+            (200, 1, 0, 48_000)
+        );
+        assert_eq!(collector.collect().unwrap().len(), 3);
+    }
+
     #[tokio::test]
     async fn test_stats_collector_interceptor() {
         let collector = StatsCollector::new();
@@ -798,7 +877,7 @@ mod tests {
             header.sequence_number = seq;
             header.timestamp = seq as u32 * 160;
             let packet = RtpPacket::new(header.clone(), vec![0u8; 160]);
-            report = report.or(collector.observe_packet(&packet, 8000));
+            report = report.or(collector.observe_packet(&packet, 8000, true));
         }
         let report = report.expect("an RR");
         match &report {
@@ -828,7 +907,7 @@ mod tests {
             header.sequence_number = seq;
             header.timestamp = seq as u32 * 160;
             let packet = RtpPacket::new(header.clone(), vec![0u8; 160]);
-            report = report.or(collector.observe_packet(&packet, 8000));
+            report = report.or(collector.observe_packet(&packet, 8000, true));
         }
         // Our first outbound packet registers the sender SSRC.
         let mut out_header = crate::rtp::RtpHeader::new(8, 1, 0, 4242);
@@ -842,7 +921,7 @@ mod tests {
         header.timestamp = 50 * 160;
         let packet = RtpPacket::new(header.clone(), vec![0u8; 160]);
         assert!(
-            collector.observe_packet(&packet, 8000).is_none(),
+            collector.observe_packet(&packet, 8000, true).is_none(),
             "we send: our SRs report, no RR"
         );
         // Our sender stops for two intervals (real time: the platform
@@ -851,7 +930,7 @@ mod tests {
         header.sequence_number = 51;
         header.timestamp = 51 * 160;
         let packet = RtpPacket::new(header, vec![0u8; 160]);
-        report = report.or(collector.observe_packet(&packet, 8000));
+        report = report.or(collector.observe_packet(&packet, 8000, true));
         match report {
             Some(RtcpPacket::ReceiverReport(rr)) => {
                 assert_eq!(rr.sender_ssrc, 4242, "fallback to the outbound SSRC");
