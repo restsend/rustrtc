@@ -111,6 +111,8 @@ pub struct JitterBuffer {
     max_delay: Duration,
     min_delay: Duration,
     capacity: usize,
+    legacy_ordering: bool,
+    bounded_reorder: bool,
     playout_config: PlayoutConfig,
     /// `tick` is playing out (not waiting for the buffer to fill).
     playing: bool,
@@ -146,6 +148,8 @@ impl JitterBuffer {
             max_delay,
             min_delay,
             capacity,
+            legacy_ordering: false,
+            bounded_reorder: false,
             playout_config: PlayoutConfig::default(),
             playing: false,
             concealed_run: 0,
@@ -155,6 +159,33 @@ impl JitterBuffer {
             last_pushed: None,
             stats: JitterBufferStats::default(),
         }
+    }
+
+    /// Construct the arrival-time buffer used by rustrtc 0.4.7.
+    /// Use with `push`, `next_pop_wait`, and `pop`. Buffered duplicates
+    /// replace their previous arrival, and capacity eviction uses the lowest
+    /// numeric sequence number, including across sequence rollover.
+    pub fn new_legacy(min_delay: Duration, max_delay: Duration, capacity: usize) -> Self {
+        Self {
+            legacy_ordering: true,
+            ..Self::new(min_delay, max_delay, capacity)
+        }
+    }
+
+    /// Arrival-driven speech playout. A gap has one deadline measured from
+    /// the first buffered successor. Later reordering cannot extend it.
+    /// Control packets belonging to the active media SSRC may share its slots.
+    pub fn new_bounded_reorder(min_age: Duration, gap_wait: Duration, capacity: usize) -> Self {
+        Self {
+            bounded_reorder: true,
+            ..Self::new(min_age, gap_wait, capacity)
+        }
+    }
+
+    /// Change the minimum delay without draining buffered packets or restarting
+    /// playout. Clocked playout uses the new target for trimming and rebuffering.
+    pub fn set_min_delay(&mut self, min_delay: Duration) {
+        self.min_delay = min_delay;
     }
 
     /// Settings for [`JitterBuffer::tick`].
@@ -413,7 +444,10 @@ impl JitterBuffer {
             return;
         };
         self.stats.received += 1;
-        if !control && let MediaSample::Audio(f) = &sample {
+        if !self.legacy_ordering
+            && !control
+            && let MediaSample::Audio(f) = &sample
+        {
             self.measure_ptime(seq, timestamp, f.clock_rate);
         }
 
@@ -457,7 +491,16 @@ impl JitterBuffer {
         // (re-INVITE remapped sequence space) rather than ordinary reordering.
         if let Some(last) = self.last_delivered_seq {
             let gap = seq.wrapping_sub(last);
-            if gap > MAX_SEQ_GAP && gap < 32768 {
+            if gap > MAX_SEQ_GAP
+                && gap < 32768
+                && !(self.bounded_reorder
+                    && self
+                        .samples
+                        .range(..=seq)
+                        .next_back()
+                        .or_else(|| self.samples.last_key_value())
+                        .is_some_and(|(&prior, _)| seq.wrapping_sub(prior) <= MAX_SEQ_GAP))
+            {
                 tracing::debug!(
                     last,
                     seq,
@@ -488,8 +531,14 @@ impl JitterBuffer {
             };
 
             let ts_diff = timestamp.wrapping_sub(last_ts);
-
-            if ts_diff > max_reasonable_jump && ts_diff < (u32::MAX / 2) {
+            // An RTP forwarder may switch timestamp origins while keeping
+            // one continuous outgoing sequence. Arrival-driven playout can
+            // retain queued speech in that case. SSRC handoffs reset above.
+            let continuous = self.bounded_reorder
+                && (self.last_delivered_seq == Some(seq.wrapping_sub(1))
+                    || self.samples.contains_key(&seq.wrapping_sub(1))
+                    || self.samples.contains_key(&seq.wrapping_add(1)));
+            if !continuous && ts_diff > max_reasonable_jump && ts_diff < (u32::MAX / 2) {
                 tracing::debug!(
                     ts_diff,
                     marker,
@@ -508,7 +557,7 @@ impl JitterBuffer {
                     },
                 );
                 return;
-            } else if ts_diff > (u32::MAX / 2) {
+            } else if !continuous && ts_diff > (u32::MAX / 2) {
                 let backward_diff = last_ts.wrapping_sub(timestamp);
                 if backward_diff > max_reasonable_jump {
                     tracing::debug!(
@@ -534,7 +583,11 @@ impl JitterBuffer {
             // Marker after a substantial gap (≥ 0.5 s) → new talkspurt after
             // silence/DTX; reset so stale buffered seqs do not block playout.
             let half_sec = clock_rate / 2;
-            if marker && ts_diff > half_sec && ts_diff < (u32::MAX / 2) && !self.samples.is_empty()
+            if !continuous
+                && marker
+                && ts_diff > half_sec
+                && ts_diff < (u32::MAX / 2)
+                && !self.samples.is_empty()
             {
                 tracing::debug!(
                     ts_diff,
@@ -546,10 +599,16 @@ impl JitterBuffer {
 
         if self.samples.contains_key(&seq) {
             self.stats.duplicates += 1;
-            return;
+            if !self.legacy_ordering {
+                return;
+            }
         }
         if self.samples.len() >= self.capacity {
-            self.drop_oldest();
+            if self.legacy_ordering {
+                self.stats.dropped += u64::from(self.samples.pop_first().is_some());
+            } else {
+                self.drop_oldest();
+            }
         }
 
         self.samples.insert(
@@ -564,23 +623,7 @@ impl JitterBuffer {
 
     pub fn pop(&mut self) -> Option<MediaSample> {
         let first_seq = self.get_first_seq()?;
-        let buffered = self.samples.get(&first_seq).unwrap();
-        let now = Instant::now();
-        let age = now.duration_since(buffered.arrival);
-
-        let is_next = if let Some(last) = self.last_delivered_seq {
-            first_seq == last.wrapping_add(1)
-        } else {
-            true
-        };
-
-        let should_deliver = if is_next {
-            age >= self.min_delay
-        } else {
-            age >= self.max_delay
-        };
-
-        if should_deliver {
+        if self.pop_wait_for(first_seq).is_zero() {
             let buffered = self.samples.remove(&first_seq).unwrap();
             self.last_delivered_seq = Some(first_seq);
             self.stats.played += 1;
@@ -601,28 +644,28 @@ impl JitterBuffer {
 
     /// Returns the duration to wait until the next packet might be ready to pop.
     pub fn next_pop_wait(&self) -> Option<Duration> {
-        let first_seq = self.get_first_seq()?;
-        let buffered = self.samples.get(&first_seq).unwrap();
-        let now = Instant::now();
-        let age = now.duration_since(buffered.arrival);
+        self.get_first_seq().map(|seq| self.pop_wait_for(seq))
+    }
 
-        let is_next = if let Some(last) = self.last_delivered_seq {
-            first_seq == last.wrapping_add(1)
-        } else {
-            true
-        };
-
-        let target_delay = if is_next {
-            self.min_delay
-        } else {
-            self.max_delay
-        };
-
-        if age >= target_delay {
-            Some(Duration::from_millis(0))
-        } else {
-            Some(target_delay - age)
+    fn pop_wait_for(&self, first_seq: u16) -> Duration {
+        let head = &self.samples[&first_seq];
+        let next = self
+            .last_delivered_seq
+            .is_none_or(|last| first_seq == last.wrapping_add(1));
+        if next {
+            return self.min_delay.saturating_sub(head.arrival.elapsed());
         }
+        // Only scan on a hole; normal in-order speech takes the fast path.
+        let gap_start = if self.bounded_reorder {
+            self.samples
+                .values()
+                .map(|sample| sample.arrival)
+                .min()
+                .unwrap()
+        } else {
+            head.arrival
+        };
+        self.max_delay.saturating_sub(gap_start.elapsed())
     }
 
     /// True when we have delivered media before and the buffer is currently empty
@@ -642,6 +685,9 @@ impl JitterBuffer {
                 let kn = *self.samples.keys().next_back()?;
                 if !is_newer(k0, kn) {
                     return Some(k0);
+                }
+                if self.legacy_ordering {
+                    return Some(kn);
                 }
                 // across wraparound (e.g. 65534, 65535, 0, 1): the oldest is
                 // the lowest of the numbers just below the wrap, all more
@@ -733,6 +779,105 @@ mod tests {
         match sample {
             MediaSample::Audio(f) => f.sequence_number.unwrap(),
             MediaSample::Video(f) => f.sequence_number.unwrap(),
+        }
+    }
+
+    #[test]
+    fn gap_wait_starts_with_first_successor_even_if_a_nearer_one_arrives_later() {
+        let mut jb =
+            JitterBuffer::new_bounded_reorder(Duration::ZERO, Duration::from_millis(60), 200);
+        jb.push(make_sample(100));
+        assert_eq!(get_seq(jb.pop().unwrap()), 100);
+        jb.push(make_sample(105));
+        // Represent the already elapsed wait independently of scheduler load.
+        jb.samples.get_mut(&105).unwrap().arrival = Instant::now() - Duration::from_millis(65);
+        jb.push(make_sample(103));
+        assert_eq!(jb.next_pop_wait(), Some(Duration::ZERO));
+        assert_eq!(get_seq(jb.pop().unwrap()), 103);
+        assert_eq!(get_seq(jb.pop().unwrap()), 105);
+        jb.push(make_sample(102));
+        assert!(jb.pop().is_none());
+        assert_eq!(jb.stats().late, 1);
+    }
+
+    #[test]
+    fn contiguous_burst_does_not_restart_before_the_consumer_drains_it() {
+        let mut jb =
+            JitterBuffer::new_bounded_reorder(Duration::ZERO, Duration::from_millis(60), 200);
+        jb.push(make_sample(100));
+        assert_eq!(get_seq(jb.pop().unwrap()), 100);
+        for seq in 101..=249 {
+            jb.push(make_sample(seq));
+        }
+        assert_eq!(jb.stats().resets, 0);
+        for seq in 101..=249 {
+            assert_eq!(get_seq(jb.pop().unwrap()), seq);
+        }
+    }
+
+    #[test]
+    fn continuous_sequence_survives_alternating_timestamp_origins_but_not_ssrc_change() {
+        let mut jb = JitterBuffer::new_bounded_reorder(Duration::ZERO, Duration::ZERO, 200);
+        jb.push(make_sample_with_ssrc(235, 7, 37600));
+        assert_eq!(get_seq(jb.pop().unwrap()), 235);
+        for (seq, ts) in [
+            (236, 37760),
+            (237, 37920),
+            (238, 4294923336),
+            (239, 4294923496),
+            (240, 38240),
+            (241, 38400),
+            (242, 4294923976),
+        ] {
+            jb.push(make_sample_with_ssrc(seq, 7, ts));
+        }
+        for seq in 236..=242 {
+            assert_eq!(get_seq(jb.pop().unwrap()), seq);
+        }
+        jb.push(make_sample_with_ssrc(243, 7, 4294924136));
+        jb.push(make_sample_with_ssrc(244, 8, 0));
+        assert_eq!(get_seq(jb.pop().unwrap()), 244);
+        assert_eq!(jb.stats().resets, 1);
+    }
+
+    #[test]
+    fn buffered_duplicates_and_wraparound_follow_selected_policy() {
+        for legacy in [true, false] {
+            let create = |capacity| {
+                if legacy {
+                    JitterBuffer::new_legacy(Duration::ZERO, Duration::ZERO, capacity)
+                } else {
+                    JitterBuffer::new(Duration::ZERO, Duration::ZERO, capacity)
+                }
+            };
+            let mut buffer = create(3);
+            buffer.push(make_sample_with_ssrc(2, 1, 20));
+            buffer.push(make_sample_with_ssrc(1, 1, 10));
+            buffer.push(make_sample_with_ssrc(3, 1, 30));
+            buffer.push(make_sample_with_ssrc(2, 1, 25));
+            let MediaSample::Audio(first) = buffer.pop().unwrap() else {
+                panic!()
+            };
+            assert_eq!(
+                (first.sequence_number, first.rtp_timestamp),
+                if legacy { (Some(2), 25) } else { (Some(1), 10) }
+            );
+
+            let mut buffer = create(3);
+            for seq in [65534, 65535, 0, 1] {
+                buffer.push(make_sample_with_ssrc(seq, 1, 123));
+            }
+            assert_eq!(get_seq(buffer.pop().unwrap()), 65535);
+            assert_eq!(get_seq(buffer.pop().unwrap()), if legacy { 1 } else { 0 });
+
+            let mut buffer = create(4);
+            for seq in [65534, 65535, 0] {
+                buffer.push(make_sample_with_ssrc(seq, 1, 123));
+            }
+            assert_eq!(
+                get_seq(buffer.pop().unwrap()),
+                if legacy { 65535 } else { 65534 }
+            );
         }
     }
 
@@ -964,6 +1109,35 @@ mod tests {
         assert_eq!(tick(&mut jb), S(10));
         jb.push(make_sample(12));
         assert_eq!(ticks(&mut jb, 2), [S(11), S(12)]);
+    }
+
+    #[test]
+    fn changing_min_delay_preserves_playout_across_a_gap() {
+        let mut jb = playout();
+        jb.set_ptime(Duration::from_millis(30));
+        jb.push(make_sample(10));
+        assert_eq!(tick(&mut jb), Idle);
+        // Change the startup target to one packet.
+        jb.set_min_delay(Duration::from_millis(30));
+        assert_eq!(tick(&mut jb), S(10));
+
+        jb.push_control(make_sample(12));
+        jb.push(make_sample(13));
+        let before = jb.stats().clone();
+        // Grow the target while playing. Both sides of a hole retain
+        // their sequence positions, including buffered control packets.
+        jb.set_min_delay(Duration::from_millis(90));
+        assert_eq!(jb.stats(), &before);
+        assert_eq!(jb.ptime(), Duration::from_millis(30));
+        assert_eq!(tick(&mut jb), Lost);
+        assert_eq!(jb.following().map(|s| get_seq(s.clone())), Some(12));
+        assert_eq!(ticks(&mut jb, 2), [S(12), S(13)]);
+        jb.pause();
+        jb.push(make_sample(14));
+        jb.push(make_sample(15));
+        assert_eq!(tick(&mut jb), Idle);
+        jb.push(make_sample(16));
+        assert_eq!(ticks(&mut jb, 3), [S(14), S(15), S(16)]);
     }
 
     #[test]
