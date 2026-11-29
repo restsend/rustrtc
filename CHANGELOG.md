@@ -1,5 +1,75 @@
 # Changelog
 
+## 0.6.11 — 2026-11-29
+
+Media-pipeline performance and observability wave: reception reports leave the
+RTP receive path, the relay fast-path allocates less and reports per-packet
+outcomes, audio playout absorbs coalesced bursts with optional bounded
+reorder, and inbound audio quality is available as typed numbers. Plus a
+developer-examples pack (voip loopback, browser echo/play/control,
+ffmpeg→browser) and three pre-existing test/feature-matrix failures fixed.
+
+### Added
+
+- **Numeric inbound audio stats**: `StatsCollector::inbound_audio_stats()`
+  returns a typed snapshot (`InboundAudioStats`: SSRC, packets received, loss,
+  interarrival jitter in RTP clock units, clock rate) of the last negotiated
+  inbound audio SSRC; the JSON report keys are unchanged (#99).
+- **Relay send outcomes**: `RtpObserver::on_relay_send_result` reports
+  per-destination `RtpRelaySendOutcome` (written / deferred written or failed /
+  rejected / simulated drop), exactly once per packet (#102).
+- **Pause a bundled audio rewrite route**:
+  `RtpTransport::bridge_audio_rewrite_rules_with_gate` lets a destination play
+  locally generated audio while other routes keep forwarding (#100).
+- **NACK history for plaintext audio routes**: retransmissions from the
+  upstream source are repaired back onto the destination's original output
+  sequence/timestamp, and `RtpTransport::rewrite_nack_sources` translates
+  destination NACKs back to `(source SSRC, sequences)` groups (#103).
+- **Bounded audio reorder** (opt-in): `JitterBuffer::new_bounded_reorder`
+  tolerates deep out-of-order arrivals within a bounded delay; default
+  construction keeps the legacy behavior byte-for-byte (#98).
+- **Coalesced-burst absorption**: the audio playout queue absorbs a burst
+  (capacity 64 → 128) and counts evicted/abandoned packets via
+  `SampleStreamTrack::drop_count()` (#97).
+- Five developer examples (`cargo run --example <name>`): `rtp_voip_loopback`
+  (ffmpeg↔rustrtc, `--selftest` verified), `browser_echo`, `browser_play_audio`,
+  `browser_remote_control` (DataChannel console), `ffmpeg_to_browser`; all
+  default to 127.0.0.1.
+- `cargo test --lib --no-default-features` is now part of `check-no_std.sh`.
+
+### Fixed
+
+- **RTCP reception reports off the receive path**: RR construction and socket
+  writes run on a dedicated task with backpressure, so a blocked RTCP write no
+  longer stalls RTP receive/relay (#95).
+- **ICE on the configured runtime**: natively bound UDP sockets are created
+  inside the configured media runtime instead of the signaling runtime (#96).
+- **Answer direction follows intent**: answers are the reverse of the offered
+  direction intersected with `set_direction` (RFC 3264 §6.1, RFC 8829
+  §5.3.1); a `sendonly` hold we started no longer answers `recvonly`.
+- **Session-level direction attributes** (`a=sendonly` at session level)
+  now apply to media sections without their own (RFC 8866 §6.7); a SIP hold
+  is answered `recvonly` instead of `sendrecv`.
+- **Jitter buffer gap reset** no longer discards buffered packets when a
+  deeply reordered packet lands behind a buffered successor (#98 follow-up).
+- **NACK repair accounting**: a repair dropped by a send-side gate restores
+  its request instead of silently burning it (#103 follow-up).
+- **Deterministic relay tests**: the relay fast-path no longer consults the
+  process-global packet-loss injection, which raced with parallel tests.
+- `t38` now implies `std` (the fax endpoint binds UDP sockets); enabling it
+  for a no_std target no longer fails to compile.
+
+### Performance
+
+- Reception-report writes no longer block the RTP receive/relay path (#95).
+- Relay rewrite reuses the negotiated MID extension block for packets without
+  source extensions instead of re-encoding per packet (#101).
+- Latching-disabled transports skip a per-packet `local_addr()` query (#96).
+- Stats collection copies bounded rows under the lock and builds JSON after
+  releasing it (#99).
+
+No breaking API changes; `RtpRelaySendOutcome` is `#[non_exhaustive]`.
+
 ## 0.6.10 — 2026-11-28
 
 RTCP now follows a plain SIP peer without rtcp-mux: reports and the BYE go to
