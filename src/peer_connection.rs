@@ -274,6 +274,22 @@ pub trait RtpReceiverInterceptor: Send + Sync {
     }
 }
 
+/// Local outcome of submitting a rewritten RTP packet to the relay transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RtpRelaySendOutcome {
+    /// A synchronous local socket write completed with this many bytes.
+    Written(usize),
+    /// The asynchronous transport completed a deferred write of this many bytes.
+    DeferredWritten(usize),
+    /// The immediate write failed or the packet could not be queued.
+    Rejected,
+    /// The asynchronous transport failed to write a queued packet.
+    DeferredWriteFailed,
+    /// Packet loss simulation skipped the socket write.
+    SimulatedDrop,
+}
+
 /// Transport-level plaintext observer — fires on the clear (post-SRTP-unprotect
 /// on ingress, pre-SRTP-protect on egress) RTP stream of an [`RtpTransport`],
 /// covering BOTH directions and ALL forwarding modes (including the relay
@@ -304,6 +320,20 @@ pub trait RtpObserver: Send + Sync {
     /// The awaited RTP send completed with bytes written. The direct relay
     /// fast path does not use this callback.
     fn on_send_complete(&self, _ssrc: u32, _payload_type: u8, _bytes: usize) {}
+
+    /// Final local disposition of a rewritten RTP send on this destination
+    /// transport, reported only once. Deferred sends report asynchronously
+    /// after the transport write resolves, while this transport is alive.
+    /// A completed local write does not imply the remote peer received it.
+    /// Rejections before transport submission, such as an inactive direction
+    /// or an unavailable SRTP session, do not produce this callback.
+    fn on_relay_send_result(
+        &self,
+        _ssrc: u32,
+        _payload_type: u8,
+        _outcome: RtpRelaySendOutcome,
+    ) {
+    }
 
     /// The latched RTP remote source (the egress destination) changed: the
     /// initial latch commit (`switch == 0`) or a competitive re-latch after
