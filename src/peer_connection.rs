@@ -8955,9 +8955,11 @@ impl RtpReceiver {
         rate
     }
 
-    /// Count a received packet; returns a compound RTCP packet (RR + SDES)
-    /// when a receiver report is due.
-    pub(crate) fn observe_reception(&self, packet: &RtpPacket) -> Option<Vec<RtcpPacket>> {
+    /// Count a received packet and identify the shared collector when an RR is due.
+    pub(crate) fn observe_reception(
+        &self,
+        packet: &RtpPacket,
+    ) -> Option<&Arc<crate::stats_collector::StatsCollector>> {
         let stats = self.reception_stats.as_ref()?;
         // Only negotiated input clock rates can turn RTP timestamps into reception jitter.
         let clock_rate = self
@@ -8968,8 +8970,7 @@ impl RtpReceiver {
         if clock_rate == 0 {
             return None;
         }
-        let report = stats.observe_packet(packet, clock_rate)?;
-        Some(stats.compound(report))
+        stats.observe_packet_for_report(packet, clock_rate).then_some(stats)
     }
 
     pub fn rtx_ssrc(&self) -> Option<u32> {

@@ -4,7 +4,7 @@ use crate::media::twcc_feedback::TwccFeedbackGenerator;
 use crate::sdp::MediaKind;
 use crate::peer_connection::{RtpObserver, RtpReceiver};
 use crate::platform::atomic64::AtomicU64;
-use crate::platform::sync::{Mutex, RwLock, mpsc};
+use crate::platform::sync::{Mutex, RwLock, mpsc, oneshot, watch};
 use crate::prelude::*;
 use crate::rtp::{RtcpPacket, RtpPacket, is_rtcp, marshal_rtcp_packets, parse_rtcp_packets};
 use crate::rtp_timeline::OutboundTimeline;
@@ -438,11 +438,23 @@ struct TwccSend {
     estimator: Option<Arc<GccBandwidthEstimator>>,
 }
 
+// Start one writer on the first report. Coalesce only wakeups so each report
+// includes the current counters for every source, even after a slow write.
+enum ReceiverReports {
+    Unregistered,
+    Ready(Weak<RtpTransport>),
+    Running {
+        due: watch::Sender<()>,
+        _stop: oneshot::Sender<()>,
+    },
+}
+
 pub struct RtpTransport {
     transport: Arc<IceConn>,
     srtp_session: Mutex<Option<Arc<Mutex<SrtpSession>>>>,
     listeners: Mutex<ListenerRegistry>,
     rtcp_listener: Mutex<Option<mpsc::Sender<Vec<RtcpPacket>>>>,
+    receiver_reports: Mutex<ReceiverReports>,
     rid_extension_id: AtomicU8,
     sdes_mid_extension_id: AtomicU8,
     abs_send_time_extension_id: AtomicU8,
@@ -516,6 +528,7 @@ impl RtpTransport {
             srtp_session: Mutex::new(None),
             listeners: Mutex::new(ListenerRegistry::default()),
             rtcp_listener: Mutex::new(None),
+            receiver_reports: Mutex::new(ReceiverReports::Unregistered),
             rid_extension_id: AtomicU8::new(EXT_ID_NONE),
             sdes_mid_extension_id: AtomicU8::new(EXT_ID_NONE),
             abs_send_time_extension_id: AtomicU8::new(EXT_ID_NONE),
@@ -701,11 +714,16 @@ impl RtpTransport {
     }
 
     pub(crate) fn register_reception_stats(
-        &self,
+        self: &Arc<Self>,
         tx: mpsc::Sender<(RtpPacket, SocketAddr)>,
         receiver: Weak<RtpReceiver>,
     ) {
-        self.listeners.lock().route_for_sender_mut(&tx).receiver = Some(receiver);
+        let mut listeners = self.listeners.lock();
+        listeners.route_for_sender_mut(&tx).receiver = Some(receiver);
+        let mut reports = self.receiver_reports.lock();
+        if matches!(*reports, ReceiverReports::Unregistered) {
+            *reports = ReceiverReports::Ready(Arc::downgrade(self));
+        }
     }
 
     pub fn set_rid_extension_id(&self, id: Option<u8>) {
@@ -1165,7 +1183,7 @@ impl RtpTransport {
         }
     }
 
-    pub async fn send_rtcp(&self, packets: &[RtcpPacket]) -> RtcResult<usize> {
+    fn prepare_rtcp(&self, packets: &[RtcpPacket]) -> RtcResult<Vec<u8>> {
         let mut raw = marshal_rtcp_packets(packets)?;
         let protected = {
             let session_guard = self.srtp_session.lock();
@@ -1187,7 +1205,58 @@ impl RtpTransport {
                 raw
             }
         };
-        self.transport.send_rtcp(&protected).await
+        Ok(protected)
+    }
+
+    pub async fn send_rtcp(&self, packets: &[RtcpPacket]) -> RtcResult<usize> {
+        self.transport.send_rtcp(&self.prepare_rtcp(packets)?).await
+    }
+
+    fn schedule_receiver_report(&self, stats: &Arc<crate::stats_collector::StatsCollector>) {
+        let mut state = self.receiver_reports.lock();
+        let owner = match &*state {
+            ReceiverReports::Unregistered => return,
+            ReceiverReports::Running { due, .. } => {
+                let _ = due.send(());
+                return;
+            }
+            ReceiverReports::Ready(owner) => owner.clone(),
+        };
+        #[allow(unused_mut)] // The embedded watch receiver uses interior mutability.
+        let (due, mut reports) = watch::channel(());
+        let (stop, cancelled) = oneshot::channel();
+        *state = ReceiverReports::Running { due, _stop: stop };
+        drop(state);
+
+        let stats = Arc::clone(stats);
+        crate::spawn_rtc(None, tracing::Span::current(), async move {
+            let writes = core::pin::pin!(async move {
+                loop {
+                    reports.borrow_and_update();
+                    let Some(transport) = owner.upgrade() else {
+                        break;
+                    };
+                    let report = stats
+                        .receiver_report()
+                        .map(|report| transport.prepare_rtcp(&stats.compound(report)));
+                    let conn = Arc::clone(&transport.transport);
+                    // A blocked write must not keep the RTP transport alive.
+                    drop(transport);
+                    let result = match report {
+                        Some(Ok(bytes)) => conn.send_rtcp(&bytes).await,
+                        Some(Err(error)) => Err(error),
+                        None => Ok(0),
+                    };
+                    if let Err(error) = result {
+                        trace!(%error, "Failed to send reception report");
+                    }
+                    if reports.changed().await.is_err() {
+                        break;
+                    }
+                }
+            });
+            crate::platform::select::select2(cancelled, writes).await;
+        });
     }
 
     /// Synchronous best-effort RTCP send for the close path, where we must NOT
@@ -1344,6 +1413,7 @@ impl RtpTransport {
         // Clear SSRC listeners
         {
             let mut listeners = self.listeners.lock();
+            *self.receiver_reports.lock() = ReceiverReports::Unregistered;
             count += listeners.by_ssrc.len();
             listeners.by_ssrc.clear();
             count += listeners.by_rid.len();
@@ -1609,10 +1679,9 @@ impl RtpTransport {
 
         // Account on the original SSRC before either forwarding or depacketization.
         if let Some(receiver) = receiver
-            && let Some(report) = receiver.observe_reception(&rtp_packet)
-            && let Err(error) = self.send_rtcp(&report).await
+            && let Some(stats) = receiver.observe_reception(&rtp_packet)
         {
-            trace!(%error, "Failed to send reception report");
+            self.schedule_receiver_report(stats);
         }
         let Some(rtp_packet) = self.try_bridge_rewrite_rtp(rtp_packet, marshal_buf, media_kind) else {
             return;
@@ -3697,7 +3766,7 @@ mod tests {
             }
         }
 
-        let source = loopback_transport();
+        let source = Arc::new(loopback_transport());
         let audio_target = Arc::new(loopback_transport());
         let video_target = Arc::new(loopback_transport());
         let audio_packets = Arc::new(CapturedRtp::default());
