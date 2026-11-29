@@ -1029,19 +1029,17 @@ impl PacketReceiver for IceConn {
         } else if (128..192).contains(&first_byte) {
             // RTP / RTCP
             let is_rtcp = packet.len() >= 2 && (200..=211).contains(&packet[1]);
-            if is_rtcp {
-            } else {
-            }
 
-            // A source the media socket can't send to (the other family,
-            // from another socket of the transport) never becomes the
-            // destination.
-            let reachable = if is_rtcp {
-                can_reach(self.rtcp_socket_rx.borrow().as_ref(), addr)
-            } else {
-                can_reach(self.socket_rx.borrow().as_ref(), addr)
-            };
-            if self.latch_on_rtp.load(Ordering::Relaxed) && reachable {
+            // Check whether the selected socket can reach a candidate only
+            // when latching is enabled. A native socket may query its local address.
+            if self.latch_on_rtp.load(Ordering::Relaxed) && {
+                let socket = if is_rtcp {
+                    &self.rtcp_socket_rx
+                } else {
+                    &self.socket_rx
+                };
+                can_reach(socket.borrow().as_ref(), addr)
+            } {
                 if is_rtcp {
                     // RTCP may teach the RTCP destination in non-mux mode, but it must
                     // never override the RTP remote address.  A *new* RTCP source must
@@ -1362,6 +1360,42 @@ mod tests {
     #[async_trait]
     impl PacketReceiver for NoopReceiver {
         async fn receive(&self, _packet: Bytes, _addr: SocketAddr, _buf: &mut Vec<u8>) {}
+    }
+
+    #[tokio::test]
+    async fn negotiated_ice_path_skips_latch_socket_address_query() {
+        use crate::platform::net::NetError;
+        struct Socket(std::sync::atomic::AtomicUsize);
+        #[async_trait]
+        impl crate::platform::net::UdpSocket for Socket {
+            async fn recv_from(&self, _: &mut [u8]) -> Result<(usize, SocketAddr), NetError> {
+                unreachable!()
+            }
+            async fn send_to(&self, _: &[u8], _: SocketAddr) -> Result<usize, NetError> {
+                unreachable!()
+            }
+            fn local_addr(&self) -> Result<SocketAddr, NetError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok("127.0.0.1:4000".parse().unwrap())
+            }
+        }
+        let socket = Arc::new(Socket(Default::default()));
+        let (_tx, rx) = watch::channel(Some(IceSocketWrapper::Platform(socket.clone())));
+        let addr = "127.0.0.1:5000".parse().unwrap();
+        let conn = IceConn::new(rx, addr, None);
+        let receiver = Arc::new(NoopReceiver);
+        conn.set_rtp_receiver(receiver.clone());
+        let packet = Bytes::from_static(&[0x80, 0x80, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]);
+        let mut scratch = Vec::new();
+        let initial = socket.0.load(Ordering::Relaxed);
+        for _ in 0..69 {
+            conn.receive(packet.clone(), addr, &mut scratch).await;
+        }
+        assert_eq!(conn.rtp_rx_count.load(Ordering::Relaxed), 69);
+        assert_eq!(socket.0.load(Ordering::Relaxed) - initial, 0);
+        conn.enable_latch_on_rtp();
+        conn.receive(packet, addr, &mut scratch).await;
+        assert!(socket.0.load(Ordering::Relaxed) > initial);
     }
 
     #[tokio::test]
