@@ -4654,6 +4654,20 @@ impl PeerConnection {
             .map(|t| t.link_stats())
     }
 
+    /// Read the last observed, negotiated inbound audio source.
+    pub fn inbound_audio_stats(&self) -> Option<crate::stats::InboundAudioStats> {
+        if !self
+            .inner
+            .transceivers
+            .lock()
+            .iter()
+            .any(|t| t.kind() == MediaKind::Audio && t.receiver.lock().is_some())
+        {
+            return None;
+        }
+        self.inner.stats_collector.inbound_audio_stats()
+    }
+
     #[allow(clippy::cloned_ref_to_slice_refs)]
     pub async fn get_stats(&self) -> RtcResult<StatsReport> {
         // The `.clone()` is required for the `Arc<StatsCollector>` ->
@@ -8960,7 +8974,11 @@ impl RtpReceiver {
         if clock_rate == 0 {
             return None;
         }
-        let report = stats.observe_packet(packet, clock_rate)?;
+        let report = stats.observe_packet(
+            packet,
+            clock_rate,
+            self.track.kind() == crate::media::frame::MediaKind::Audio,
+        )?;
         Some(stats.compound(report))
     }
 
@@ -9992,6 +10010,50 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "release-mode measurement of the public sampling entry points"]
+    async fn inbound_quality_snapshot_cost() {
+        use core::hint::black_box;
+        let pc = PeerConnection::new(RtcConfiguration::sip());
+        let (_tx, track, _feedback) = sample_track(crate::media::frame::MediaKind::Audio, 64);
+        pc.add_track(track, RtpCodecParameters::default()).unwrap();
+        for streams in [1, 8, 32] {
+            for ssrc in 1..=streams {
+                for seq in 1..=2 {
+                    let packet = RtpPacket::new(
+                        crate::rtp::RtpHeader::new(0, seq, u32::from(seq) * 160, ssrc),
+                        vec![0xff; 20],
+                    );
+                    pc.inner
+                        .stats_collector
+                        .observe_packet(&packet, 8000, ssrc == streams);
+                }
+            }
+            assert_eq!(pc.inbound_audio_stats().unwrap().ssrc, streams);
+            let mut full = Vec::new();
+            let mut typed = Vec::new();
+            for _ in 0..7 {
+                let start = std::time::Instant::now();
+                for _ in 0..10_000 {
+                    black_box(pc.get_stats().await.unwrap());
+                }
+                full.push(start.elapsed().as_nanos() / 10_000);
+                let start = std::time::Instant::now();
+                for _ in 0..10_000 {
+                    black_box(pc.inbound_audio_stats().unwrap());
+                }
+                typed.push(start.elapsed().as_nanos() / 10_000);
+            }
+            full.sort_unstable();
+            typed.sort_unstable();
+            eprintln!(
+                "{streams} inbound SSRCs: get_stats={}ns, inbound_audio_stats={}ns (median of seven 10000-read runs)",
+                full[3], typed[3]
+            );
+        }
+        pc.close();
+    }
+
+    #[tokio::test]
     async fn rewrite_bridge_preserves_inbound_report_stats() {
         use crate::rtp::{ReportBlock, parse_rtcp_packets};
         use crate::stats::StatsKind;
@@ -10029,6 +10091,7 @@ mod tests {
             pc.wait_for_rtp_transport_ready(Duration::from_secs(2))
                 .await
                 .unwrap();
+            assert!(pc.inbound_audio_stats().is_none());
             let local = sender.transport().unwrap().local_addr();
             let late_track = if dynamic_rid {
                 let transceiver = pc.get_transceivers().remove(0);
@@ -10123,6 +10186,21 @@ mod tests {
                 Some(50),
                 "reception must count each packet once (direct={direct}, dynamic_rid={dynamic_rid})"
             );
+            let typed = pc
+                .inbound_audio_stats()
+                .expect("negotiated audio has receive counters");
+            let values = &inbound.unwrap().values;
+            assert_eq!(typed.ssrc, 4242);
+            assert_eq!(
+                typed.packets_received,
+                values["packetsReceived"].as_u64().unwrap()
+            );
+            assert_eq!(
+                i64::from(typed.packets_lost),
+                values["packetsLost"].as_i64().unwrap()
+            );
+            assert_eq!(u64::from(typed.jitter), values["jitter"].as_u64().unwrap());
+            assert_eq!(typed.clock_rate, 8000);
             if report.is_none() {
                 let mut buffer = [0u8; 1500];
                 let (size, _) = crate::platform::time::with_timeout(
@@ -10177,6 +10255,34 @@ mod tests {
                             || entry.values["ssrc"] != 4343),
                     "unknown negotiated clocks must not invent reception statistics"
                 );
+                assert_eq!(pc.inbound_audio_stats().unwrap().ssrc, 4242);
+            }
+            if direct {
+                // A replacement source has a larger SSRC than its predecessor.
+                // Selecting the first inbound stats row would keep reporting 4242.
+                pc.get_transceivers()[0].receiver().unwrap().set_ssrc(4848);
+                let packet = RtpPacket::new(
+                    crate::rtp::RtpHeader::new(0, 100, 16000, 4848),
+                    vec![0x62; 160],
+                );
+                remote
+                    .send_to(&packet.marshal().unwrap(), local)
+                    .await
+                    .unwrap();
+                crate::platform::time::with_timeout(Duration::from_secs(1), async {
+                    let mut buffer = [0u8; 1500];
+                    loop {
+                        let (n, _) = remote.recv_from(&mut buffer).await.unwrap();
+                        if RtpPacket::parse(&buffer[..n]).is_ok_and(|p| p.payload == packet.payload)
+                        {
+                            break;
+                        }
+                    }
+                })
+                .await
+                .expect("replacement speech must complete the real relay path");
+                let current = pc.inbound_audio_stats().unwrap();
+                assert_eq!((current.ssrc, current.packets_received), (4848, 1));
             }
             pc.clear_rtp_rewrite_bridge();
             pc.close();

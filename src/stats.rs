@@ -32,6 +32,17 @@ pub enum StatsKind {
     Custom(String),
 }
 
+/// Cumulative receive counters for one negotiated audio SSRC.
+/// Interarrival jitter is in units of the negotiated RTP clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InboundAudioStats {
+    pub ssrc: u32,
+    pub packets_received: u64,
+    pub packets_lost: i32,
+    pub jitter: u32,
+    pub clock_rate: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct StatsEntry {
     pub id: StatsId,
