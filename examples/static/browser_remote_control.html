@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>rustrtc browser_remote_control — DataChannel audio console</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 640px; margin: 40px auto; padding: 0 16px; }
+  button { padding: 10px 20px; font-size: 16px; margin: 4px; }
+  #status { margin: 16px 0; font-weight: 600; }
+  #log { height: 160px; overflow-y: scroll; border: 1px solid #ccc; border-radius: 6px;
+         padding: 8px; font-family: ui-monospace, monospace; font-size: 12px; }
+  #meter { width: 100%; height: 24px; background: #eee; border-radius: 6px; overflow: hidden; margin-top: 8px; }
+  #level { height: 100%; width: 0%; background: #2ea44f; transition: width 60ms linear; }
+  .row { margin: 10px 0; }
+  code { background: #f4f4f4; padding: 2px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<h1>rustrtc browser_remote_control</h1>
+<p>The server sends a PCMU tone over WebRTC; the buttons send JSON commands
+over a DataChannel that turn it on/off and change its pitch. You hear and see
+every command land.</p>
+
+<div id="status">Status: idle</div>
+<button id="connect">Connect</button>
+<button id="stop" disabled>Stop</button>
+
+<div class="row">
+  <button id="power-on" disabled>Power ON</button>
+  <button id="power-off" disabled>Power OFF</button>
+  <button id="freq-440" disabled>440 Hz</button>
+  <button id="freq-880" disabled>880 Hz</button>
+  <button id="status-cmd" disabled>Status</button>
+</div>
+
+<p>Live audio level (what you hear)</p>
+<div id="meter"><div id="level"></div></div>
+
+<div id="log"></div>
+
+<audio id="playout" autoplay></audio>
+
+<script>
+const statusEl = document.getElementById('status');
+const logEl = document.getElementById('log');
+const levelEl = document.getElementById('level');
+const connectBtn = document.getElementById('connect');
+const stopBtn = document.getElementById('stop');
+const audioEl = document.getElementById('playout');
+const cmdButtons = ['power-on','power-off','freq-440','freq-880','status-cmd']
+  .map(id => document.getElementById(id));
+
+let pc = null, dc = null, audioCtx = null, meterRaf = 0;
+
+function setStatus(s) { statusEl.textContent = 'Status: ' + s; }
+function log(msg) {
+  const div = document.createElement('div');
+  div.textContent = msg;
+  logEl.appendChild(div);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+function send(cmd) {
+  if (!dc || dc.readyState !== 'open') return;
+  const json = JSON.stringify(cmd);
+  dc.send(json);
+  log('→ sent: ' + json);
+}
+function enableCmds(on) { cmdButtons.forEach(b => b.disabled = !on); }
+
+function startMeter(remoteStream) {
+  audioCtx = new AudioContext();
+  const src = audioCtx.createMediaStreamSource(remoteStream);
+  const analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 512;
+  src.connect(analyser);
+  const buf = new Uint8Array(analyser.fftSize);
+  (function tick() {
+    analyser.getByteTimeDomainData(buf);
+    let sum = 0;
+    for (let i = 0; i < buf.length; i++) { const v = (buf[i] - 128) / 128; sum += v * v; }
+    const rms = Math.sqrt(sum / buf.length);
+    levelEl.style.width = Math.min(100, rms * 400) + '%';
+    meterRaf = requestAnimationFrame(tick);
+  })();
+}
+function stopMeter() {
+  cancelAnimationFrame(meterRaf);
+  if (audioCtx) { audioCtx.close(); audioCtx = null; }
+  levelEl.style.width = '0%';
+}
+
+async function gatherIce(pc) {
+  if (pc.iceGatheringState === 'complete') return;
+  await new Promise(resolve => {
+    const check = () => {
+      if (pc.iceGatheringState === 'complete') {
+        pc.removeEventListener('icegatheringstatechange', check);
+        resolve();
+      }
+    };
+    pc.addEventListener('icegatheringstatechange', check);
+  });
+}
+
+connectBtn.onclick = async () => {
+  try {
+    connectBtn.disabled = true;
+    setStatus('connecting...');
+    pc = new RTCPeerConnection();
+
+    // Negotiated DataChannel id 0 — pre-agreed with the server out of band.
+    dc = pc.createDataChannel('control', { negotiated: true, id: 0 });
+    dc.onopen = () => { setStatus('control channel open'); enableCmds(true); send({cmd:'status'}); };
+    dc.onmessage = e => {
+      try {
+        const ack = JSON.parse(e.data);
+        log('← ack: ' + JSON.stringify(ack));
+      } catch { log('← ' + e.data); }
+    };
+    dc.onclose = () => { enableCmds(false); log('control channel closed'); };
+
+    // The audio leg: we only receive the server's tone.
+    pc.addTransceiver('audio', { direction: 'recvonly' });
+    pc.ontrack = e => {
+      audioEl.srcObject = e.streams[0];
+      startMeter(e.streams[0]);
+    };
+    pc.onconnectionstatechange = () => setStatus('connection: ' + pc.connectionState);
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await gatherIce(pc);
+
+    const res = await fetch('/offer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sdp: pc.localDescription.sdp })
+    });
+    const answer = await res.json();
+    await pc.setRemoteDescription(new RTCSessionDescription(answer));
+    setStatus('negotiated — tone should start, try the buttons');
+    stopBtn.disabled = false;
+  } catch (err) {
+    setStatus('error: ' + err.message);
+    connectBtn.disabled = false;
+  }
+};
+
+stopBtn.onclick = () => {
+  stopMeter();
+  enableCmds(false);
+  if (pc) { pc.close(); pc = null; }
+  setStatus('stopped');
+  logEl.innerHTML = '';
+  connectBtn.disabled = false;
+  stopBtn.disabled = true;
+};
+
+document.getElementById('power-on').onclick = () => send({cmd:'power', on:true});
+document.getElementById('power-off').onclick = () => send({cmd:'power', on:false});
+document.getElementById('freq-440').onclick = () => send({cmd:'freq', hz:440});
+document.getElementById('freq-880').onclick = () => send({cmd:'freq', hz:880});
+document.getElementById('status-cmd').onclick = () => send({cmd:'status'});
+</script>
+</body>
+</html>

@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>rustrtc browser_play_audio — server pushes sound</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 640px; margin: 40px auto; padding: 0 16px; }
+  button { padding: 10px 24px; font-size: 16px; margin-right: 8px; }
+  #status { margin: 16px 0; font-weight: 600; }
+  #stats { font-family: ui-monospace, monospace; font-size: 13px; margin-top: 12px; white-space: pre-line; }
+  code { background: #f4f4f4; padding: 2px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<h1>rustrtc browser_play_audio</h1>
+<p>The server pushes PCMU/8000 audio (a 440 Hz tone, or a µ-law file with
+<code>--file</code>) into this page over WebRTC. Click Connect and turn the
+volume up — a steady tone means the pipeline
+<code>sample_track → RtpSender → SRTP → browser</code> works end to end.</p>
+
+<div id="status">Status: idle</div>
+<button id="connect">Connect</button>
+<button id="stop" disabled>Stop</button>
+
+<div id="stats">packets: -</div>
+
+<audio id="playout" autoplay></audio>
+
+<script>
+const statusEl = document.getElementById('status');
+const statsEl = document.getElementById('stats');
+const connectBtn = document.getElementById('connect');
+const stopBtn = document.getElementById('stop');
+const audioEl = document.getElementById('playout');
+
+let pc = null, statsTimer = 0;
+
+function setStatus(s) { statusEl.textContent = 'Status: ' + s; }
+
+async function pollStats() {
+  if (!pc) return;
+  const report = await pc.getStats();
+  let line = '';
+  report.forEach(s => {
+    if (s.type === 'inbound-rtp' && s.kind === 'audio') {
+      line += `packets received: ${s.packetsReceived ?? '-'}\n`;
+      line += `bytes received:   ${s.bytesReceived ?? '-'}\n`;
+      line += `jitter: ${s.jitter != null ? s.jitter.toFixed(4) : '-'}  loss: ${s.packetsLost ?? '-'}\n`;
+    }
+  });
+  if (line) statsEl.textContent = line;
+}
+
+async function gatherIce(pc) {
+  if (pc.iceGatheringState === 'complete') return;
+  await new Promise(resolve => {
+    const check = () => {
+      if (pc.iceGatheringState === 'complete') {
+        pc.removeEventListener('icegatheringstatechange', check);
+        resolve();
+      }
+    };
+    pc.addEventListener('icegatheringstatechange', check);
+  });
+}
+
+connectBtn.onclick = async () => {
+  try {
+    connectBtn.disabled = true;
+    setStatus('connecting...');
+    pc = new RTCPeerConnection();
+
+    // We only want to RECEIVE: the server answers sendonly with its tone.
+    pc.addTransceiver('audio', { direction: 'recvonly' });
+
+    pc.ontrack = e => {
+      setStatus('playing');
+      audioEl.srcObject = e.streams[0];
+    };
+    pc.onconnectionstatechange = () => setStatus('connection: ' + pc.connectionState);
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await gatherIce(pc);
+
+    const res = await fetch('/offer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sdp: pc.localDescription.sdp })
+    });
+    const answer = await res.json();
+    await pc.setRemoteDescription(new RTCSessionDescription(answer));
+    setStatus('negotiated — listen for the tone');
+    stopBtn.disabled = false;
+    statsTimer = setInterval(pollStats, 1000);
+  } catch (err) {
+    setStatus('error: ' + err.message);
+    connectBtn.disabled = false;
+  }
+};
+
+stopBtn.onclick = () => {
+  clearInterval(statsTimer);
+  if (pc) { pc.close(); pc = null; }
+  setStatus('stopped');
+  statsEl.textContent = 'packets: -';
+  connectBtn.disabled = false;
+  stopBtn.disabled = true;
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>rustrtc ffmpeg_to_browser — RTP to WebRTC</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 680px; margin: 40px auto; padding: 0 16px; }
+  button { padding: 10px 24px; font-size: 16px; margin-right: 8px; }
+  #status { margin: 16px 0; font-weight: 600; }
+  #stats { font-family: ui-monospace, monospace; font-size: 13px; margin-top: 12px; white-space: pre-line; }
+  pre { background: #f4f4f4; padding: 10px; border-radius: 6px; overflow-x: auto; font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>rustrtc ffmpeg_to_browser</h1>
+<p>ffmpeg sends plain RTP (PCMU/8000) to <code>udp://127.0.0.1:5004</code>;
+rustrtc relays it through a rewrite bridge into this page over WebRTC.</p>
+
+<p><b>Step 1</b> — click Connect:</p>
+<div id="status">Status: idle</div>
+<button id="connect">Connect</button>
+<button id="stop" disabled>Stop</button>
+
+<p><b>Step 2</b> — start ffmpeg (any time):</p>
+<pre>ffmpeg -re -f lavfi -i "sine=frequency=440:sample_rate=8000" \
+  -ac 1 -ar 8000 -c:a pcm_mulaw -f rtp rtp://127.0.0.1:5004</pre>
+
+<p><b>Step 3</b> — listen. Live counters:</p>
+<div id="stats">waiting...</div>
+
+<audio id="playout" autoplay></audio>
+
+<script>
+const statusEl = document.getElementById('status');
+const statsEl = document.getElementById('stats');
+const connectBtn = document.getElementById('connect');
+const stopBtn = document.getElementById('stop');
+const audioEl = document.getElementById('playout');
+
+let pc = null, statsTimer = 0;
+
+function setStatus(s) { statusEl.textContent = 'Status: ' + s; }
+
+async function pollStats() {
+  if (!pc) return;
+  const report = await pc.getStats();
+  report.forEach(s => {
+    if (s.type === 'inbound-rtp' && s.kind === 'audio') {
+      statsEl.textContent =
+        `packets received: ${s.packetsReceived ?? '-'}\n` +
+        `bytes received:   ${s.bytesReceived ?? '-'}\n` +
+        `jitter: ${s.jitter != null ? s.jitter.toFixed(4) : '-'}  loss: ${s.packetsLost ?? '-'}`;
+    }
+  });
+}
+
+async function gatherIce(pc) {
+  if (pc.iceGatheringState === 'complete') return;
+  await new Promise(resolve => {
+    const check = () => {
+      if (pc.iceGatheringState === 'complete') {
+        pc.removeEventListener('icegatheringstatechange', check);
+        resolve();
+      }
+    };
+    pc.addEventListener('icegatheringstatechange', check);
+  });
+}
+
+connectBtn.onclick = async () => {
+  try {
+    connectBtn.disabled = true;
+    setStatus('connecting...');
+    pc = new RTCPeerConnection();
+
+    // We only RECEIVE: the server answers sendonly and relays ffmpeg's RTP.
+    pc.addTransceiver('audio', { direction: 'recvonly' });
+
+    pc.ontrack = e => {
+      setStatus('playing (start ffmpeg if you have not)');
+      audioEl.srcObject = e.streams[0];
+    };
+    pc.onconnectionstatechange = () => setStatus('connection: ' + pc.connectionState);
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await gatherIce(pc);
+
+    const res = await fetch('/offer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sdp: pc.localDescription.sdp })
+    });
+    const answer = await res.json();
+    await pc.setRemoteDescription(new RTCSessionDescription(answer));
+    setStatus('negotiated — start ffmpeg');
+    stopBtn.disabled = false;
+    statsTimer = setInterval(pollStats, 1000);
+  } catch (err) {
+    setStatus('error: ' + err.message);
+    connectBtn.disabled = false;
+  }
+};
+
+stopBtn.onclick = () => {
+  clearInterval(statsTimer);
+  if (pc) { pc.close(); pc = null; }
+  setStatus('stopped');
+  statsEl.textContent = 'waiting...';
+  connectBtn.disabled = false;
+  stopBtn.disabled = true;
+};
+</script>
+</body>
+</html>
