@@ -8,8 +8,10 @@
 //!   carry a source SSRC, sequence number, and timestamp. The timeline anchors
 //!   on the first packet of a run and maps following packets from that anchor
 //!   (scaling timestamp deltas when `in_clock != out_clock`), preserving source
-//!   loss, reordering, retransmission, and spacing. It re-anchors when there is
-//!   no anchor, the source SSRC changes, or the stream jumps
+//!   loss, reordering, retransmission, and spacing. It re-anchors when there
+//!   is no anchor, the source SSRC changes, the ingress relay route changes
+//!   (the route-less local send path shares the run of the route currently
+//!   relaying through a shared timeline), or the stream jumps
 //!   (sequence leaves `SEQ_REORDER_WINDOW` or timestamp steps beyond 2 s).
 //! - **Generated frames** (`write_frame`: playback, silence, transcoding)
 //!   advance `seq + 1` and `ts + ptime` in steady state, catching up by real
@@ -37,10 +39,30 @@ const PLAYBACK_GAP: Duration = Duration::from_millis(200);
 #[derive(Clone, Copy, Debug)]
 struct Anchor {
     ssrc: u32,
+    relay_route: Option<u64>,
     seq_offset: u16,
     nack_span: u16,
     in_ts: u32,
     out_ts: u32,
+}
+
+/// Whether a packet from `route` may continue the run anchored by
+/// `anchor_route`. Distinct relay routes keep distinct runs: two ingress
+/// routes can carry the same peer SSRC with unrelated sequence spaces. The
+/// route-less local send path is the exception — a rewrite bridge installed
+/// on a sender's own timeline shares its sequence/timestamp space, so either
+/// side continues the other's active run (the route currently writing).
+fn shares_anchor_route(
+    anchor_route: Option<u64>,
+    route: Option<u64>,
+    installed: Option<u64>,
+) -> bool {
+    match (anchor_route, route) {
+        (a, r) if a == r => true,
+        (Some(r), None) | (None, Some(r)) => installed == Some(r),
+        (Some(_), Some(_)) => false,
+        (None, None) => false,
+    }
 }
 
 #[derive(Debug)]
@@ -48,10 +70,14 @@ struct State {
     clock_rate: u32,
     ptime: Duration,
     cur_seq: u16,
+    seq_position: u64,
     cur_ts: u32,
     /// Monotonic instant when `cur_ts` last moved forward.
     cur_ts_at: Instant,
     anchor: Option<Anchor>,
+    /// Ingress route of the most recent relayed write. The route-less local
+    /// send path continues this route's run (see `shares_anchor_route`).
+    relay_route: Option<u64>,
 }
 
 impl State {
@@ -61,6 +87,7 @@ impl State {
 
     fn push(&mut self, ticks: u32) -> (u16, u32) {
         self.cur_seq = self.cur_seq.wrapping_add(1);
+        self.seq_position += 1;
         self.cur_ts = self.cur_ts.wrapping_add(ticks);
         self.cur_ts_at = Instant::now();
         (self.cur_seq, self.cur_ts)
@@ -85,9 +112,11 @@ impl OutboundTimeline {
                 clock_rate,
                 ptime: DEFAULT_PTIME,
                 cur_seq: initial_seq,
+                seq_position: 0,
                 cur_ts: initial_ts,
                 cur_ts_at: Instant::now(),
                 anchor: None,
+                relay_route: None,
             }),
         })
     }
@@ -132,6 +161,7 @@ impl OutboundTimeline {
         let mut state = self.state.lock();
         state.anchor = None;
         state.cur_seq = state.cur_seq.wrapping_add(1);
+        state.seq_position += 1;
         packet.header.ssrc = self.ssrc;
         packet.header.sequence_number = state.cur_seq;
     }
@@ -144,7 +174,32 @@ impl OutboundTimeline {
     /// current SSRC that would map before the start of the active run (caller
     /// should drop it without re-anchoring).
     pub fn write_peer(&self, packet: &mut crate::rtp::RtpPacket, in_clock: u32) -> bool {
-        self.write_peer_packet(packet, in_clock, Some(packet.header.sequence_number))
+        self.write_relay(packet, in_clock, None).is_some()
+    }
+
+    /// The position and number of new slots allocated to a relayed packet.
+    /// A reordered packet uses an existing position and allocates zero slots.
+    ///
+    /// Runs are anchored per ingress `relay_route`. The route-less local send
+    /// path (`write_peer`) is the exception: a rewrite bridge installed on a
+    /// sender's own timeline shares its sequence/timestamp space, so either
+    /// side continues the other's active run.
+    pub(crate) fn write_relay(
+        &self,
+        packet: &mut crate::rtp::RtpPacket,
+        in_clock: u32,
+        relay_route: Option<u64>,
+    ) -> Option<(u64, u16)> {
+        self.write_peer_packet(
+            packet,
+            in_clock,
+            Some(packet.header.sequence_number),
+            relay_route,
+        )
+    }
+
+    pub(crate) fn relay_position(&self) -> u64 {
+        self.state.lock().seq_position
     }
 
     pub(crate) fn write_unsequenced_video(
@@ -152,7 +207,7 @@ impl OutboundTimeline {
         packet: &mut crate::rtp::RtpPacket,
         in_clock: u32,
     ) -> bool {
-        self.write_peer_packet(packet, in_clock, None)
+        self.write_peer_packet(packet, in_clock, None, None).is_some()
     }
 
     fn write_peer_packet(
@@ -160,10 +215,16 @@ impl OutboundTimeline {
         packet: &mut crate::rtp::RtpPacket,
         in_clock: u32,
         source_sequence: Option<u16>,
-    ) -> bool {
+        relay_route: Option<u64>,
+    ) -> Option<(u64, u16)> {
         let mut state = self.state.lock();
         let out_clock = state.clock_rate;
         let ssrc = packet.header.ssrc;
+        // Remember which relay route is currently writing, so the local send
+        // path (`None`) can continue its run (see `shares_anchor_route`).
+        if relay_route.is_some() {
+            state.relay_route = relay_route;
+        }
         // A locally packetized frame can have a timestamp but no RTP
         // sequence yet. Continue after the active run's virtual source cursor.
         let seq = source_sequence.unwrap_or_else(|| {
@@ -175,6 +236,7 @@ impl OutboundTimeline {
         let max_step = state.ticks(MAX_TS_STEP);
         if let Some(mut anchor) = state.anchor
             && anchor.ssrc == ssrc
+            && shares_anchor_route(anchor.relay_route, relay_route, state.relay_route)
         {
             let out_seq = seq.wrapping_add(anchor.seq_offset);
             let (out_ts, exact) = if in_clock == out_clock {
@@ -194,10 +256,11 @@ impl OutboundTimeline {
                 if dseq < 0 && dseq.unsigned_abs() > anchor.nack_span {
                     // Late packet from before this run's anchor: drop it rather
                     // than reusing an earlier run's sequence or re-anchoring.
-                    return false;
+                    return None;
                 }
                 if dseq > 0 {
                     state.cur_seq = out_seq;
+                    state.seq_position += dseq as u64;
                     anchor.nack_span = (anchor.nack_span + dseq as u16).min(SEQ_REORDER_WINDOW);
                 }
                 if dts > 0 {
@@ -212,7 +275,8 @@ impl OutboundTimeline {
                 packet.header.ssrc = self.ssrc;
                 packet.header.sequence_number = out_seq;
                 packet.header.timestamp = out_ts;
-                return true;
+                let position = state.seq_position.saturating_add_signed(i64::from(dseq.min(0)));
+                return Some((position, dseq.max(0) as u16));
             }
         }
 
@@ -221,6 +285,7 @@ impl OutboundTimeline {
         let (out_seq, out_ts) = state.push(step);
         state.anchor = Some(Anchor {
             ssrc,
+            relay_route,
             seq_offset: out_seq.wrapping_sub(seq),
             nack_span: 0,
             in_ts: ts,
@@ -229,7 +294,7 @@ impl OutboundTimeline {
         packet.header.ssrc = self.ssrc;
         packet.header.sequence_number = out_seq;
         packet.header.timestamp = out_ts;
-        true
+        Some((state.seq_position, 1))
     }
 
     /// Advance generated audio by one `ptime` interval in place, catching up by
@@ -525,5 +590,55 @@ mod tests {
         let (next_seq, next_ts) = send_peer(&t, 42, 51, 8000);
         assert_eq!(next_seq, 102);
         assert_eq!(next_ts, first_ts);
+    }
+
+    fn send_relay(
+        t: &OutboundTimeline,
+        ssrc: u32,
+        seq: u16,
+        ts: u32,
+        route: Option<u64>,
+    ) -> (u16, u32) {
+        let mut pkt = RtpPacket::new(RtpHeader::new(0, seq, ts, ssrc), Vec::new());
+        t.write_relay(&mut pkt, t.clock_rate(), route);
+        (pkt.header.sequence_number, pkt.header.timestamp)
+    }
+
+    /// A rewrite bridge installed on the sender's timeline and the sender's
+    /// own `write_peer` samples share one run across route alternation: the
+    /// source's loss hole is preserved, a reordered packet stays inside the
+    /// run's nack span, and no wall-clock re-anchor intervenes.
+    #[test]
+    fn shared_timeline_alternates_local_send_and_relay_without_re_anchoring() {
+        let t = timeline();
+        let route = Some(7);
+        assert_eq!(send_relay(&t, 0xB, 300, 9_000, route), (1000, 50_000));
+        assert_eq!(send_relay(&t, 0xB, 301, 9_160, route), (1001, 50_160));
+        // Upstream loses 302; the app passes 303 through the local send path,
+        // then the bridge relays 304. The run continues seamlessly (no
+        // sequence burn, no ts jump): the output hole mirrors the source's.
+        assert_eq!(send_peer(&t, 0xB, 303, 9_480), (1003, 50_480));
+        assert_eq!(send_relay(&t, 0xB, 304, 9_640, route), (1004, 50_640));
+        // A reordered packet just before the hole still maps inside the run.
+        assert_eq!(send_relay(&t, 0xB, 302, 9_320, route), (1002, 50_320));
+        // ... and alternation keeps flowing in both directions afterwards.
+        assert_eq!(send_peer(&t, 0xB, 305, 9_800), (1005, 50_800));
+        assert_eq!(send_relay(&t, 0xB, 306, 9_960, route), (1006, 50_960));
+        assert_eq!(t.next_sequence_number(), 1007);
+    }
+
+    /// Two ingress routes carrying the same peer SSRC keep independent runs
+    /// even on one shared timeline: their upstream sequence spaces are
+    /// unrelated, so each route change re-anchors.
+    #[test]
+    fn distinct_relay_routes_never_share_a_run() {
+        let t = timeline();
+        assert_eq!(send_relay(&t, 0xB, 300, 9_000, Some(7)), (1000, 50_000));
+        // Route 9's packet with a source gap must not map through route 7's
+        // run (which would preserve the hole at out 1002); it re-anchors and
+        // takes the next sequence instead.
+        assert_eq!(send_relay(&t, 0xB, 302, 9_320, Some(9)).0, 1001);
+        // Route 7's run was replaced; its next packet re-anchors too.
+        assert_eq!(send_relay(&t, 0xB, 301, 9_160, Some(7)).0, 1002);
     }
 }

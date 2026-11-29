@@ -5,17 +5,19 @@ use crate::sdp::MediaKind;
 use crate::peer_connection::{RtpObserver, RtpReceiver, RtpRelaySendOutcome};
 use crate::platform::atomic64::AtomicU64;
 use crate::platform::sync::{Mutex, RwLock, mpsc, oneshot, watch};
+use crate::platform::time::Instant;
 use crate::prelude::*;
 use crate::rtp::{RtcpPacket, RtpPacket, is_rtcp, marshal_rtcp_packets, parse_rtcp_packets};
 use crate::rtp_timeline::OutboundTimeline;
 use crate::srtp::{SrtpPacket, SrtpSession};
 use crate::transports::PacketReceiver;
 use crate::transports::ice::conn::{DeferredSendResult, IceConn, TrySendOutcome};
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeSet, VecDeque};
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use core::net::SocketAddr;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering};
+use core::time::Duration;
 use tracing::{debug, trace};
 
 /// Successful transport submissions for one sender SSRC, shared by paced,
@@ -194,6 +196,193 @@ impl From<RtpRewriteRule> for PreparedRewriteRule {
     }
 }
 
+const REWRITE_NACK_SLOTS: usize = 256;
+const REWRITE_NACK_AGE: Duration = Duration::from_secs(3);
+static NEXT_REWRITE_NACK_ROUTE: AtomicU64 = AtomicU64::new(1);
+
+struct RewriteNackSlot {
+    source_ssrc: u32,
+    source_sequence: u16,
+    source_header: Option<(u32, u8)>,
+    reference_timestamp: u32,
+    output_ssrc: u32,
+    output_sequence: u16,
+    output_position: u64,
+    timestamp_offset: u32,
+    created: Instant,
+    requested: bool,
+}
+
+struct RewriteNackHistory {
+    // Different ingress routes can carry the same peer SSRC. Their sequence
+    // anchors must remain distinct even when they share this outbound sender.
+    route: u64,
+    slots: VecDeque<RewriteNackSlot>,
+    requests: usize,
+    /// Historical repairs dropped by a send-side gate after their request was
+    /// restored, for rate-limited logging.
+    discarded_repairs: usize,
+}
+
+impl RewriteNackHistory {
+    fn new() -> Self {
+        Self {
+            route: NEXT_REWRITE_NACK_ROUTE.fetch_add(1, Ordering::Relaxed),
+            slots: VecDeque::new(),
+            requests: 0,
+            discarded_repairs: 0,
+        }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while self
+            .slots
+            .front()
+            .is_some_and(|slot| now.duration_since(slot.created) >= REWRITE_NACK_AGE)
+        {
+            if self.slots.pop_front().is_some_and(|slot| slot.requested) {
+                self.requests -= 1;
+            }
+        }
+    }
+
+    fn remember(
+        &mut self,
+        source: (u32, u16, u32, u8),
+        packet: &RtpPacket,
+        position: u64,
+        advance: u16,
+        now: Instant,
+    ) {
+        let (source_ssrc, source_sequence, source_timestamp, source_pt) = source;
+        let original = (source_timestamp, source_pt);
+        if advance == 0 {
+            if let Some(slot) = self.slots.iter_mut().rev().find(|slot| {
+                slot.output_ssrc == packet.header.ssrc
+                    && slot.output_position == position
+                    && slot.source_ssrc == source_ssrc
+                    && slot.source_sequence == source_sequence
+            }) {
+                slot.source_header.get_or_insert(original);
+            }
+            return;
+        }
+
+        let count = usize::from(advance).min(REWRITE_NACK_SLOTS);
+        let excess = (self.slots.len() + count).saturating_sub(REWRITE_NACK_SLOTS);
+        self.requests -= self.slots.drain(..excess).filter(|slot| slot.requested).count();
+        for offset in (0..count as u16).rev() {
+            self.slots.push_back(RewriteNackSlot {
+                source_ssrc,
+                source_sequence: source_sequence.wrapping_sub(offset),
+                source_header: (offset == 0).then_some(original),
+                reference_timestamp: source_timestamp,
+                output_ssrc: packet.header.ssrc,
+                output_sequence: packet.header.sequence_number.wrapping_sub(offset),
+                output_position: position - u64::from(offset),
+                timestamp_offset: packet.header.timestamp.wrapping_sub(source_timestamp),
+                created: now,
+                requested: false,
+            });
+        }
+    }
+
+    /// Rewrite a requested slot's upstream retransmission in place onto its
+    /// original output sequence and timestamp. Returns the matched slot's
+    /// index so the caller can call [`Self::restore_request`] when the
+    /// rewritten packet is dropped by a send-side gate; `None` when no slot
+    /// (or more than one equally plausible slot) matches.
+    fn repair(
+        &mut self,
+        packet: &mut RtpPacket,
+        output_ssrc: u32,
+        output_position: u64,
+        clock_rate: u32,
+    ) -> Option<usize> {
+        let original = (packet.header.timestamp, packet.header.payload_type);
+        let mut matching = self.slots.iter_mut().enumerate().filter(|(_, slot)| {
+            slot.requested
+                && slot.output_ssrc == output_ssrc
+                && slot.source_ssrc == packet.header.ssrc
+                && slot.source_sequence == packet.header.sequence_number
+                && output_position.saturating_sub(slot.output_position) < REWRITE_NACK_SLOTS as u64
+                && slot.source_header.map_or_else(
+                    || {
+                        (original.0.wrapping_sub(slot.reference_timestamp) as i32).unsigned_abs()
+                            <= clock_rate.saturating_mul(2)
+                    },
+                    |header| header == original,
+                )
+        });
+        let Some((slot_index, slot)) = matching.next() else {
+            return None;
+        };
+        if matching.next().is_some() {
+            return None;
+        }
+        slot.requested = false;
+        self.requests -= 1;
+        slot.source_header = Some(original);
+        packet.header.ssrc = slot.output_ssrc;
+        packet.header.sequence_number = slot.output_sequence;
+        packet.header.timestamp = packet.header.timestamp.wrapping_add(slot.timestamp_offset);
+        Some(slot_index)
+    }
+
+    /// Re-mark a repaired slot as requested after its rewritten packet could
+    /// not be sent, so a later retransmission can repair it again.
+    fn restore_request(&mut self, slot: usize) {
+        if let Some(slot) = self.slots.get_mut(slot)
+            && !slot.requested
+        {
+            slot.requested = true;
+            self.requests += 1;
+        }
+    }
+
+    fn requesting(
+        &mut self,
+        output_ssrc: u32,
+        output_position: u64,
+        lost: &[u16],
+    ) -> Vec<(u32, Vec<u16>)> {
+        self.expire(Instant::now());
+        let mut unique_sources = BTreeSet::new();
+        let mut ambiguous_sources = BTreeSet::new();
+        for slot in &self.slots {
+            let source = (slot.source_ssrc, slot.source_sequence);
+            if !unique_sources.insert(source) {
+                ambiguous_sources.insert(source);
+            }
+        }
+        let mut groups = BTreeMap::<u32, Vec<u16>>::new();
+        for slot in &mut self.slots {
+            if slot.output_ssrc == output_ssrc
+                && output_position.saturating_sub(slot.output_position) < REWRITE_NACK_SLOTS as u64
+                && lost.contains(&slot.output_sequence)
+                && !ambiguous_sources.contains(&(slot.source_ssrc, slot.source_sequence))
+            {
+                groups.entry(slot.source_ssrc).or_default().push(slot.source_sequence);
+                if !slot.requested {
+                    slot.requested = true;
+                    self.requests += 1;
+                }
+            }
+        }
+        groups.into_iter().collect()
+    }
+}
+
+/// Outcome of rewriting one packet through a bridge.
+enum RewriteOutcome {
+    /// Mapped through the route as a fresh (non-historical) packet.
+    Relayed,
+    /// A NACK-driven upstream retransmission mapped onto an old output slot;
+    /// `slot` is its history index, needed for request accounting if a
+    /// send-side gate drops the rewritten packet.
+    HistoricalRepair { slot: usize },
+}
+
 struct RewriteBridge {
     /// Destination, held **weakly**: a bridge must not keep a closed
     /// destination transport (and the TWCC flush loop it keeps alive) alive
@@ -209,6 +398,7 @@ struct RewriteBridge {
     /// use for any other rewritten SSRC. Every rewritten packet is mapped
     /// through one as a peer packet (see [`crate::rtp_timeline`]).
     timelines: BTreeMap<u32, Arc<OutboundTimeline>>,
+    nack_history: Option<RewriteNackHistory>,
 }
 
 impl RewriteBridge {
@@ -224,6 +414,7 @@ impl RewriteBridge {
             rules: rules.into_iter().map(PreparedRewriteRule::from).collect(),
             forwarding_enabled: None,
             timelines: timelines.into_iter().map(|t| (t.ssrc(), t)).collect(),
+            nack_history: None,
         }
     }
 
@@ -256,14 +447,23 @@ impl RewriteBridge {
             })
     }
 
-    /// Rewrite a primary packet or its negotiated repair. Returns false when
-    /// there is no route or the repair falls outside the active primary run.
+    #[cfg(test)]
     fn rewrite_packet(&mut self, packet: &mut RtpPacket) -> bool {
+        matches!(
+            self.rewrite_packet_with_history(packet),
+            Some(RewriteOutcome::Relayed | RewriteOutcome::HistoricalRepair { .. })
+        )
+    }
+
+    /// Rewrite a primary packet or its negotiated repair. A historical NACK
+    /// repair reuses an old RTP sequence number and may only be sent as plaintext.
+    fn rewrite_packet_with_history(&mut self, packet: &mut RtpPacket) -> Option<RewriteOutcome> {
         let Some((prepared, repair)) = Self::rule_for(&self.rules, packet.header.payload_type)
         else {
-            return false;
+            return None;
         };
         let rule = &prepared.rule;
+        let mut outcome = RewriteOutcome::Relayed;
         // An RTX header belongs to the incoming repair SSRC. Rebuild the
         // destination MID and TWCC rather than forwarding source extension IDs.
         if self.options.strip_extensions || repair.is_some() {
@@ -273,11 +473,11 @@ impl RewriteBridge {
         if let Some(rtx) = repair {
             let source_ssrc = match rtx.source_ssrcs {
                 Some((primary, repair_ssrc)) if repair_ssrc == packet.header.ssrc => Some(primary),
-                Some(_) => return false,
+                Some(_) => return None,
                 None => None,
             };
             let Some(original_sequence) = crate::rtx::decode_osn(&packet.payload) else {
-                return false;
+                return None;
             };
             let Some((sequence, timestamp)) = self.timelines.get(&rule.out_ssrc).and_then(|timeline| {
                 timeline.translate_rtx(
@@ -287,7 +487,7 @@ impl RewriteBridge {
                     packet.header.timestamp,
                 )
             }) else {
-                return false;
+                return None;
             };
             let mut payload = BytesMut::with_capacity(packet.payload.len());
             payload.extend_from_slice(&crate::rtx::encode_osn(sequence));
@@ -307,9 +507,38 @@ impl RewriteBridge {
                     packet.header.timestamp.wrapping_sub(160),
                 )
             });
-            if !timeline.write_peer(packet, timeline.clock_rate()) {
-                return false;
-            }
+            outcome = if let Some(history) = self.nack_history.as_mut() {
+                let now = Instant::now();
+                let clock_rate = timeline.clock_rate();
+                history.expire(now);
+                let mut repaired_slot = None;
+                if history.requests != 0 {
+                    repaired_slot = history.repair(
+                        packet,
+                        rule.out_ssrc,
+                        timeline.relay_position(),
+                        clock_rate,
+                    );
+                }
+                if let Some(slot) = repaired_slot {
+                    RewriteOutcome::HistoricalRepair { slot }
+                } else {
+                    let source = (
+                        packet.header.ssrc,
+                        packet.header.sequence_number,
+                        packet.header.timestamp,
+                        packet.header.payload_type,
+                    );
+                    let (position, advance) =
+                        timeline.write_relay(packet, clock_rate, Some(history.route))?;
+                    history.remember(source, packet, position, advance, now);
+                    RewriteOutcome::Relayed
+                }
+            } else if !timeline.write_peer(packet, timeline.clock_rate()) {
+                return None;
+            } else {
+                RewriteOutcome::Relayed
+            };
             if let Some(payload_type) = rule.out_payload_type {
                 packet.header.payload_type = payload_type;
             }
@@ -323,7 +552,22 @@ impl RewriteBridge {
         } else if let (Some(ext_id), Some(mid)) = (rule.sdes_mid_extension_id, &rule.sdes_mid) {
             let _ = packet.header.set_extension(ext_id, mid.as_bytes());
         }
-        true
+        Some(outcome)
+    }
+
+    /// A send-side gate will drop a historical repair whose request
+    /// [`RewriteNackHistory::repair`] already consumed (e.g. the destination
+    /// gained SRTP after this plaintext route was installed). Restore the
+    /// request so the next upstream retransmission can repair the slot again
+    /// instead of forcing the destination to NACK into a dead route. Returns
+    /// whether the drop should be logged now (rate-limited).
+    fn discard_historical_repair(&mut self, slot: usize) -> bool {
+        let Some(history) = self.nack_history.as_mut() else {
+            return true;
+        };
+        history.restore_request(slot);
+        history.discarded_repairs += 1;
+        history.discarded_repairs <= 3 || history.discarded_repairs.is_multiple_of(100)
     }
 }
 
@@ -863,8 +1107,16 @@ impl RtpTransport {
     fn install_rewrite_bridge(
         &self,
         media_kind: Option<MediaKind>,
-        bridge: RewriteBridge,
+        mut bridge: RewriteBridge,
     ) {
+        if media_kind == Some(MediaKind::Audio)
+            && bridge
+                .target
+                .upgrade()
+                .is_some_and(|target| !target.srtp_required && !target.has_srtp())
+        {
+            bridge.nack_history = Some(RewriteNackHistory::new());
+        }
         let mut bridges = self.rewrite_bridges.lock();
         if let Some((_, existing)) = bridges.iter_mut().find(|(kind, _)| *kind == media_kind) {
             *existing = bridge;
@@ -940,6 +1192,82 @@ impl RtpTransport {
         let mut bridge = RewriteBridge::new(dst, options, rules, timelines);
         bridge.forwarding_enabled = Some(forwarding_enabled);
         self.install_rewrite_bridge(Some(MediaKind::Audio), bridge);
+    }
+
+    /// Translate a destination NACK back onto the upstream sources of a
+    /// plaintext per-media audio rewrite route
+    /// ([`Self::bridge_media_rewrite_rules`]). The destination only sees the
+    /// rewritten output SSRC and sequence space; this maps its `lost` output
+    /// sequences back to the `(source SSRC, source sequence)` pairs the route
+    /// recently relayed (a bounded window: the last 256 slots or 3 s,
+    /// whichever expires first). Returns `(source SSRC, sequences)` groups in
+    /// upstream run order, ready for building RFC 4585 GenericNack packets —
+    /// a group spanning more than one PID+BLP window (17 sequences) must be
+    /// split across several NACKs.
+    ///
+    /// Call this on the transport the rewrite route is installed on (`self`)
+    /// as soon as a GenericNack arrives **on the destination transport** for
+    /// the rewritten SSRC (via the destination's RTCP listener or the peer
+    /// connection's RTCP stream), then send the returned groups upstream on
+    /// `self`. The upstream senders retransmit into this transport, and the
+    /// relay repairs them back onto the destination's original output
+    /// sequence and timestamp.
+    ///
+    /// Returns empty when the destination requires or has SRTP (the history
+    /// is only kept for plaintext destinations), when no audio rewrite route
+    /// targets `destination`, when `output_ssrc` has no relay history, or
+    /// when nothing in `lost` is still in the recent window. The window
+    /// includes gaps in prior peer runs but omits slots used by generated
+    /// (`write_frame`) packets, which have no source mapping. If the
+    /// destination gains SRTP after install, pending requests are dropped
+    /// with a warning; re-install the bridge once negotiation settles.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rustrtc::rtp::{GenericNack, RtcpPacket};
+    /// use rustrtc::transports::rtp::RtpTransport;
+    ///
+    /// /// Handle one GenericNack received on the destination leg.
+    /// fn re_nack_upstream(
+    ///     source: &RtpTransport,
+    ///     destination: &RtpTransport,
+    ///     local_ssrc: u32,
+    ///     nack: &GenericNack,
+    /// ) {
+    ///     for (source_ssrc, sequences) in
+    ///         source.rewrite_nack_sources(destination, nack.media_ssrc, &nack.lost_packets)
+    ///     {
+    ///         source.send_rtcp_sync(&[RtcpPacket::GenericNack(GenericNack {
+    ///             sender_ssrc: local_ssrc,
+    ///             media_ssrc: source_ssrc,
+    ///             lost_packets: sequences,
+    ///         })]);
+    ///     }
+    /// }
+    /// ```
+    pub fn rewrite_nack_sources(
+        &self,
+        destination: &RtpTransport,
+        output_ssrc: u32,
+        lost: &[u16],
+    ) -> Vec<(u32, Vec<u16>)> {
+        if destination.srtp_required || destination.has_srtp() {
+            return Vec::new();
+        }
+        let mut bridges = self.rewrite_bridges.lock();
+        let Some((_, bridge)) = bridges.iter_mut().find(|(kind, bridge)| {
+            *kind == Some(MediaKind::Audio)
+                && core::ptr::eq(bridge.target.as_ptr(), destination)
+        }) else {
+            return Vec::new();
+        };
+        let Some(timeline) = bridge.timelines.get(&output_ssrc) else {
+            return Vec::new();
+        };
+        bridge.nack_history.as_mut().map_or_else(Vec::new, |history| {
+            history.requesting(output_ssrc, timeline.relay_position(), lost)
+        })
     }
 
     pub fn clear_bridge_rewrite(&self) {
@@ -1351,7 +1679,7 @@ impl RtpTransport {
             return Some(packet);
         }
         let _packet_len = packet.encoded_len();
-        let target = {
+        let (target, historical_repair) = {
             let mut bridges = self.rewrite_bridges.lock();
             if bridges.is_empty() {
                 return Some(packet);
@@ -1388,10 +1716,37 @@ impl RtpTransport {
             {
                 packet.header.remove_extension(feedback.ext_id());
             }
-            if !bridge.rewrite_packet(&mut packet) {
-                return None;
+            let rewritten = bridge.rewrite_packet_with_history(&mut packet)?;
+            // A historical repair reuses an old output sequence number: it may
+            // only leave as plaintext while the destination may send. If a gate
+            // would drop it, restore the request `repair()` consumed — burning
+            // it would leave the destination NACKing again with no repair in
+            // flight. The destination's SRTP state is re-checked inside the
+            // protect block below, where a session that appeared in between
+            // still drops the repair (plaintext-only by construction).
+            let mut historical_repair = false;
+            if let RewriteOutcome::HistoricalRepair { slot } = rewritten {
+                let reason = if !target.rtp_send_allowed_for(packet.header.ssrc) {
+                    Some("destination egress paused")
+                } else if target.srtp_required || target.has_srtp() {
+                    Some("destination requires SRTP")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    if bridge.discard_historical_repair(slot) {
+                        tracing::warn!(
+                            reason,
+                            ssrc = packet.header.ssrc,
+                            sequence = packet.header.sequence_number,
+                            "rewrite bridge: dropping historical NACK repair, request restored"
+                        );
+                    }
+                    return None;
+                }
+                historical_repair = true;
             }
-            target
+            (target, historical_repair)
         };
         if !target.rtp_send_allowed_for(packet.header.ssrc) {
             // Relayed, but the destination stream may not send: drop.
@@ -1409,6 +1764,13 @@ impl RtpTransport {
         {
             let session_guard = target.srtp_session.lock();
             if let Some(session) = &*session_guard {
+                if historical_repair {
+                    debug!(
+                        ssrc = packet.header.ssrc,
+                        "rewrite bridge: destination SRTP session appeared mid-relay, dropping plaintext historical NACK repair"
+                    );
+                    return None;
+                }
                 let mut srtp = session.lock();
                 let protected_len = srtp.protected_rtp_len(&packet);
                 marshal_buf.resize(protected_len, 0);
@@ -1871,6 +2233,7 @@ mod tests {
                 .collect(),
                 forwarding_enabled: None,
                 timelines: BTreeMap::new(),
+                nack_history: None,
             };
             for (pt, mid) in [(9, "0"), (102, "1")] {
                 let mut packet = RtpPacket::new(
@@ -1918,6 +2281,7 @@ mod tests {
             .into()],
             forwarding_enabled: None,
             timelines: [(100, timeline.clone())].into(),
+            nack_history: None,
         };
         let mut first = RtpPacket::new(RtpHeader::new(96, u16::MAX - 1, 30_000, 9), vec![1]);
         let mut later = RtpPacket::new(RtpHeader::new(96, 0, 36_000, 9), vec![2]);
@@ -4276,6 +4640,234 @@ mod tests {
             relay(&from_c, 8, 10, 123_616, 0xC).header.sequence_number,
             5008
         );
+    }
+
+    #[tokio::test]
+    async fn rewrite_nack_history_repairs_an_old_hole_without_moving_the_timeline() {
+        use crate::transports::ice::IceSocketWrapper;
+        use tokio::{net::UdpSocket, sync::watch, time::timeout};
+
+        let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        socket.writable().await.unwrap();
+        let (_socket_tx, socket_rx) = watch::channel(Some(IceSocketWrapper::Udp(socket)));
+        let destination = Arc::new(RtpTransport::new(
+            IceConn::new(socket_rx, sink.local_addr().unwrap(), None),
+            false,
+        ));
+        let source = loopback_transport();
+        let timeline = OutboundTimeline::new(100, 8000, 4999, 70_000 - 160);
+        source.bridge_media_rewrite_rules(
+            MediaKind::Audio,
+            destination.clone(),
+            Default::default(),
+            RtpRewriteRule::from_params(RtpRewriteBridgeParams {
+                out_ssrc: 100,
+                payload_type: Some(18),
+                ..Default::default()
+            }),
+            vec![timeline.clone()],
+        );
+        let addr = "127.0.0.1:5000".parse().unwrap();
+        let relay = |ssrc, sequence, timestamp| {
+            let packet = RtpPacket::new(
+                crate::rtp::RtpHeader::new(18, sequence, timestamp, ssrc),
+                vec![sequence as u8; 20],
+            );
+            let source = &source;
+            let sink = &sink;
+            async move {
+                source.feed_packet(Bytes::from(packet.marshal().unwrap()), addr).await;
+                let mut buffer = [0; 1500];
+                let len = timeout(core::time::Duration::from_secs(1), sink.recv(&mut buffer))
+                    .await
+                    .expect("rewritten RTP arrives")
+                    .unwrap();
+                RtpPacket::parse(&buffer[..len]).unwrap()
+            }
+        };
+
+        assert_eq!(relay(11, 300, 1000).await.header.sequence_number, 5000);
+        assert_eq!(relay(11, 303, 1480).await.header.sequence_number, 5003);
+        let mut prompt = RtpPacket::new(crate::rtp::RtpHeader::new(0, 0, 0, 0), vec![0; 160]);
+        timeline.write_frame(&mut prompt);
+        assert_eq!(prompt.header.sequence_number, 5004);
+        assert_eq!(relay(22, 700, 2000).await.header.sequence_number, 5005);
+
+        let unrelated_destination = loopback_transport();
+        assert!(source.rewrite_nack_sources(&unrelated_destination, 100, &[5001]).is_empty());
+        assert_eq!(
+            source.rewrite_nack_sources(&destination, 100, &[5001, 5002, 5004, 5005]),
+            [(11, vec![301, 302]), (22, vec![700])],
+        );
+        let repaired = relay(11, 301, 1160).await;
+        assert_eq!(repaired.header.sequence_number, 5001);
+        assert_eq!(repaired.header.timestamp, 70_160);
+        assert_eq!(repaired.header.payload_type, 18);
+        assert_eq!(repaired.payload.as_ref(), &[45; 20]);
+        assert_eq!(timeline.next_sequence_number(), 5006);
+        assert_eq!(relay(22, 701, 2160).await.header.sequence_number, 5006);
+    }
+
+    /// The shared-timeline contract end to end: the destination sender's own
+    /// samples (`timeline.write_peer`, no route) and the bridge's relayed
+    /// packets continue one run — the local sample takes prev+1 with the
+    /// source's timestamp, and the bridge's next relay lands right after it
+    /// with the source's loss hole preserved.
+    #[tokio::test]
+    async fn shared_timeline_alternates_local_samples_and_bridge_relay_on_the_wire() {
+        use crate::transports::ice::IceSocketWrapper;
+        use tokio::{net::UdpSocket, sync::watch, time::timeout};
+
+        let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        socket.writable().await.unwrap();
+        let (_socket_tx, socket_rx) = watch::channel(Some(IceSocketWrapper::Udp(socket)));
+        let destination = Arc::new(RtpTransport::new(
+            IceConn::new(socket_rx, sink.local_addr().unwrap(), None),
+            false,
+        ));
+        let source = loopback_transport();
+        let timeline = OutboundTimeline::new(100, 8000, 4999, 70_000 - 160);
+        source.bridge_media_rewrite_rules(
+            MediaKind::Audio,
+            destination.clone(),
+            Default::default(),
+            RtpRewriteRule::from_params(RtpRewriteBridgeParams {
+                out_ssrc: 100,
+                payload_type: Some(18),
+                ..Default::default()
+            }),
+            vec![timeline.clone()],
+        );
+        let addr = "127.0.0.1:5000".parse().unwrap();
+        let relay = |ssrc, sequence, timestamp| {
+            let packet = RtpPacket::new(
+                crate::rtp::RtpHeader::new(18, sequence, timestamp, ssrc),
+                vec![sequence as u8; 20],
+            );
+            let source = &source;
+            let sink = &sink;
+            async move {
+                source
+                    .feed_packet(Bytes::from(packet.marshal().unwrap()), addr)
+                    .await;
+                let mut buffer = [0; 1500];
+                let len = timeout(core::time::Duration::from_secs(1), sink.recv(&mut buffer))
+                    .await
+                    .expect("rewritten RTP arrives")
+                    .unwrap();
+                RtpPacket::parse(&buffer[..len]).unwrap()
+            }
+        };
+
+        assert_eq!(relay(11, 300, 1000).await.header.sequence_number, 5000);
+        assert_eq!(relay(11, 301, 1160).await.header.sequence_number, 5001);
+        // The sender passes its own sample of upstream packet 302 through the
+        // shared timeline: it continues the bridge's run at prev+1.
+        let mut local = RtpPacket::new(crate::rtp::RtpHeader::new(18, 302, 1320, 11), vec![2; 20]);
+        timeline.write_peer(&mut local, 8000);
+        assert_eq!(local.header.sequence_number, 5002);
+        assert_eq!(local.header.timestamp, 70_320);
+        // Upstream loses 303; the bridge's relay of 304 lands right after the
+        // local sample, preserving the source's hole at output 5003.
+        let last = relay(11, 304, 1640).await;
+        assert_eq!(last.header.sequence_number, 5004);
+        assert_eq!(last.header.timestamp, 70_640);
+    }
+
+    /// A historical repair dropped by a send-side gate must not burn its NACK
+    /// request: the request is restored, so once the gate clears (even after
+    /// the run switched to another source, where a plain re-map would produce
+    /// a wrong sequence), the next upstream retransmission is repaired to its
+    /// original output slot.
+    #[tokio::test]
+    async fn dropped_historical_repair_restores_its_nack_request() {
+        use crate::transports::ice::IceSocketWrapper;
+        use tokio::{net::UdpSocket, sync::watch, time::timeout};
+
+        let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        socket.writable().await.unwrap();
+        let (_socket_tx, socket_rx) = watch::channel(Some(IceSocketWrapper::Udp(socket)));
+        let destination = Arc::new(RtpTransport::new(
+            IceConn::new(socket_rx, sink.local_addr().unwrap(), None),
+            false,
+        ));
+        let source = loopback_transport();
+        let timeline = OutboundTimeline::new(100, 8000, 4999, 70_000 - 160);
+        source.bridge_media_rewrite_rules(
+            MediaKind::Audio,
+            destination.clone(),
+            Default::default(),
+            RtpRewriteRule::from_params(RtpRewriteBridgeParams {
+                out_ssrc: 100,
+                payload_type: Some(18),
+                ..Default::default()
+            }),
+            vec![timeline.clone()],
+        );
+        let addr = "127.0.0.1:5000".parse().unwrap();
+        let feed = |ssrc, sequence, timestamp| {
+            let packet = RtpPacket::new(
+                crate::rtp::RtpHeader::new(18, sequence, timestamp, ssrc),
+                vec![sequence as u8; 20],
+            );
+            let source = &source;
+            async move {
+                source
+                    .feed_packet(Bytes::from(packet.marshal().unwrap()), addr)
+                    .await
+            }
+        };
+        let recv = || {
+            let sink = &sink;
+            async move {
+                let mut buffer = [0; 1500];
+                let len = timeout(core::time::Duration::from_secs(1), sink.recv(&mut buffer))
+                    .await
+                    .expect("rewritten RTP arrives")
+                    .unwrap();
+                RtpPacket::parse(&buffer[..len]).unwrap()
+            }
+        };
+
+        feed(11, 300, 1000).await;
+        assert_eq!(recv().await.header.sequence_number, 5000);
+        feed(11, 303, 1480).await;
+        assert_eq!(recv().await.header.sequence_number, 5003);
+
+        // The destination NACKs output 5001; the route records the request.
+        assert_eq!(
+            source.rewrite_nack_sources(&destination, 100, &[5001]),
+            [(11, vec![301])],
+        );
+
+        // Egress is paused when the upstream retransmission arrives: the
+        // repair cannot leave, but its request must be restored, not burned.
+        destination.set_rtp_send_allowed(false);
+        feed(11, 301, 1160).await;
+        let mut buffer = [0; 1500];
+        assert!(
+            timeout(
+                core::time::Duration::from_millis(250),
+                sink.recv(&mut buffer)
+            )
+            .await
+            .is_err(),
+            "no repair leaves while destination egress is paused"
+        );
+
+        // The request survived: after egress resumes and the run switches to
+        // another source, the same retransmission is repaired to its original
+        // output sequence instead of being re-anchored onto the new run.
+        destination.set_rtp_send_allowed(true);
+        feed(22, 700, 2000).await;
+        assert_eq!(recv().await.header.sequence_number, 5004);
+        feed(11, 301, 1160).await;
+        let repaired = recv().await;
+        assert_eq!(repaired.header.sequence_number, 5001);
+        assert_eq!(repaired.header.timestamp, 70_160);
     }
 
     /// Only SSRCs with a timeline are mapped; the other rules keep the
