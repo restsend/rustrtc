@@ -284,7 +284,7 @@ pub struct StatsCollector {
     /// Maps compact NTP → send time for outgoing Sender Reports, used to compute
     /// round-trip time from the LSR/DLSR fields of incoming Receiver Reports.
     sent_sr_times: Mutex<BTreeMap<u32, RttInstant>>,
-    last_rr_sent: Mutex<Option<Instant>>,
+    last_rr_scheduled: Mutex<Option<Instant>>,
     /// Monotonic counter used only to pace RR emission.
     packets_since_rr: AtomicU64,
     /// The SSRC and CNAME of our first sender, known before it sends
@@ -452,6 +452,14 @@ impl StatsCollector {
     }
 
     pub(crate) fn observe_packet(&self, packet: &RtpPacket, clock_rate: u32) -> Option<RtcpPacket> {
+        if self.observe_packet_for_report(packet, clock_rate) {
+            self.receiver_report()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn observe_packet_for_report(&self, packet: &RtpPacket, clock_rate: u32) -> bool {
         let size = Self::packet_size(packet);
         let now = Instant::now();
         {
@@ -467,7 +475,17 @@ impl StatsCollector {
             );
         }
         // Opportunistic RR so recv-only / silent-send legs still emit feedback.
-        self.maybe_receiver_report(0)
+        let n = self.packets_since_rr.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.sender_reports() {
+            return false;
+        }
+        let mut last = self.last_rr_scheduled.lock();
+        let due = last.map_or(n >= 50, |t| t.elapsed() >= RR_MIN_INTERVAL && n >= 10);
+        if due {
+            *last = Some(now);
+            self.packets_since_rr.store(0, Ordering::Relaxed);
+        }
+        due
     }
 
     fn packet_size(packet: &RtpPacket) -> u64 {
@@ -498,19 +516,8 @@ impl StatsCollector {
                 .any(|o| recent(o.last_seen))
     }
 
-    fn maybe_receiver_report(&self, _feedback_ssrc: u32) -> Option<RtcpPacket> {
-        let n = self.packets_since_rr.fetch_add(1, Ordering::Relaxed) + 1;
+    pub(crate) fn receiver_report(&self) -> Option<RtcpPacket> {
         if self.sender_reports() {
-            return None;
-        }
-        let due = {
-            let last = self.last_rr_sent.lock();
-            match *last {
-                None => n >= 50,
-                Some(t) => t.elapsed() >= RR_MIN_INTERVAL && n >= 10,
-            }
-        };
-        if !due {
             return None;
         }
         let blocks = self.build_report_blocks();
@@ -521,8 +528,6 @@ impl StatsCollector {
         let sender_ssrc = (self.local_source.lock().as_ref().map(|(ssrc, _)| *ssrc))
             .or_else(|| self.local_outbound.lock().keys().next().copied())
             .unwrap_or(0);
-        *self.last_rr_sent.lock() = Some(Instant::now());
-        self.packets_since_rr.store(0, Ordering::Relaxed);
         Some(RtcpPacket::ReceiverReport(ReceiverReport {
             sender_ssrc,
             report_blocks: blocks,
