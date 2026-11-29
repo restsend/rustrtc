@@ -27,9 +27,10 @@ fn test_rust_server_go_client() {
         .expect("Failed to build Rust example");
     assert!(status.success());
 
-    // 1. Build Go binary
+    // 1. Build Go binary (unique output file: the two e2e tests may run in
+    // parallel and must not race on the same binary path)
     let status = Command::new("go")
-        .args(["build", "-o", "interop_pion_go", "."])
+        .args(["build", "-o", "interop_pion_go_server", "."])
         .current_dir("examples/interop_pion_go")
         .status();
 
@@ -99,7 +100,7 @@ fn test_go_server_rust_client() {
         .expect("Failed to build Rust example");
     assert!(status.success());
 
-    // 1. Build Go binary
+    // 1. Build Go binary (graceful skip: go may be absent on dev machines)
     let status = Command::new("go")
         .args(["build", "-o", "interop_pion_go", "."])
         .current_dir("examples/interop_pion_go")

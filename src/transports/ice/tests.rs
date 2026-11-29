@@ -1878,7 +1878,7 @@ async fn test_nomination_uses_nomination_timeout_not_stun_timeout() -> Result<()
 /// arrives as `Some(true)`, because the longer `nomination_timeout` allows
 /// sufficient retransmissions to get through.
 ///
-/// This test uses `PACKET_LOSS_RATE` to drop ~30 % of packets and confirms that
+/// This test injects ~30 % loss on its own transports and confirms that
 /// with the default `nomination_timeout` (2× `stun_timeout`) nomination succeeds
 /// where with only `stun_timeout` it would be far more likely to fail.
 ///
@@ -1889,20 +1889,10 @@ async fn test_nomination_uses_nomination_timeout_not_stun_timeout() -> Result<()
 #[tokio::test]
 #[serial]
 async fn test_nomination_succeeds_under_moderate_packet_loss() -> Result<()> {
-    // 30% packet loss: rate = 3000 (units: 1/10000th, compared against random % 10000)
-    // Use a scope guard to ensure PACKET_LOSS_RATE is always restored, even if the test panics.
-    struct ScopeGuard {
-        prev: u32,
-    }
-    impl Drop for ScopeGuard {
-        fn drop(&mut self) {
-            PACKET_LOSS_RATE.store(self.prev, Ordering::SeqCst);
-        }
-    }
-    let _guard = ScopeGuard {
-        prev: PACKET_LOSS_RATE.swap(3000, Ordering::SeqCst),
-    };
-
+    // 30% packet loss: rate = 3000 (units: 1/10000th, compared against random % 10000).
+    // Loss is scoped to THIS test's transports: parallel tests must not see
+    // injected drops (a global rate raced with concurrent relay/nomination
+    // tests and made their timing assertions flaky).
     let result: Result<()> = async {
         let mut config1 = RtcConfiguration::webrtc();
         let mut config2 = RtcConfiguration::webrtc();
@@ -1913,6 +1903,8 @@ async fn test_nomination_succeeds_under_moderate_packet_loss() -> Result<()> {
         config2.stun_timeout = Duration::from_secs(5);
 
         let (controlling, controlled) = setup_host_pair(config1, config2).await;
+        controlling.set_packet_loss_permille10k(3000);
+        controlled.set_packet_loss_permille10k(3000);
 
         let mut ctrl_nom_rx = controlling.subscribe_nomination_complete();
         let ctrl_state = controlling.subscribe_state();
@@ -3092,19 +3084,7 @@ async fn test_nomination_fallback_controlled_side_works() -> Result<()> {
 #[tokio::test]
 #[serial]
 async fn test_nomination_race_under_high_packet_loss() -> Result<()> {
-    struct ScopeGuard {
-        prev: u32,
-    }
-    impl Drop for ScopeGuard {
-        fn drop(&mut self) {
-            PACKET_LOSS_RATE.store(self.prev, Ordering::SeqCst);
-        }
-    }
-
-    let _guard = ScopeGuard {
-        prev: PACKET_LOSS_RATE.swap(8000, Ordering::SeqCst),
-    };
-
+    // 80% loss scoped to this test's transports (see the 30% variant above).
     let mut config1 = RtcConfiguration::webrtc();
     let mut config2 = RtcConfiguration::webrtc();
     config1.nomination_timeout = Duration::from_secs(3);
@@ -3113,6 +3093,8 @@ async fn test_nomination_race_under_high_packet_loss() -> Result<()> {
     config2.stun_timeout = Duration::from_secs(1);
 
     let (controlling, controlled) = setup_host_pair(config1, config2).await;
+    controlling.set_packet_loss_permille10k(8000);
+    controlled.set_packet_loss_permille10k(8000);
 
     let ctrl_state = controlling.subscribe_state();
     let ctrd_state = controlled.subscribe_state();

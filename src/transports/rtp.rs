@@ -1177,12 +1177,13 @@ impl RtpTransport {
         );
     }
 
-    /// Install an audio rewrite route that can be suspended while the
-    /// destination plays locally generated audio. While disabled, incoming
-    /// audio is delivered to local listeners without rewriting, and other
-    /// media routes continue forwarding.
-    pub fn bridge_audio_rewrite_rules_with_gate(
+    /// Install a media rewrite route that can be suspended while the
+    /// destination plays locally generated media. While disabled, incoming
+    /// packets of that kind are delivered to local listeners without
+    /// rewriting, and other media routes keep forwarding.
+    pub fn bridge_media_rewrite_rules_with_gate(
         &self,
+        kind: MediaKind,
         dst: Arc<RtpTransport>,
         options: RtpRewriteBridgeOptions,
         rules: Vec<RtpRewriteRule>,
@@ -1191,7 +1192,7 @@ impl RtpTransport {
     ) {
         let mut bridge = RewriteBridge::new(dst, options, rules, timelines);
         bridge.forwarding_enabled = Some(forwarding_enabled);
-        self.install_rewrite_bridge(Some(MediaKind::Audio), bridge);
+        self.install_rewrite_bridge(Some(kind), bridge);
     }
 
     /// Translate a destination NACK back onto the upstream sources of a
@@ -1814,8 +1815,8 @@ impl RtpTransport {
                 Some(Box::new(move |result| {
                     if let Some(target) = target.upgrade() {
                         let outcome = match result {
-                            Ok(bytes) => RtpRelaySendOutcome::DeferredWritten(*bytes),
-                            Err(_) => RtpRelaySendOutcome::DeferredWriteFailed,
+                            Ok(bytes) => RtpRelaySendOutcome::Sent { bytes: *bytes, deferred: true },
+                            Err(_) => RtpRelaySendOutcome::NotDelivered { deferred: true },
                         };
                         target.fire_relay_send_result(ssrc, payload_type, outcome);
                     }
@@ -1824,10 +1825,9 @@ impl RtpTransport {
         );
         if observe_result {
             let outcome = match &result {
-                Ok(TrySendOutcome::Written(bytes)) => Some(RtpRelaySendOutcome::Written(*bytes)),
-                Ok(TrySendOutcome::SimulatedDrop) => Some(RtpRelaySendOutcome::SimulatedDrop),
+                Ok(TrySendOutcome::Written(bytes)) => Some(RtpRelaySendOutcome::Sent { bytes: *bytes, deferred: false }),
                 Ok(TrySendOutcome::Deferred) => None,
-                Err(_) => Some(RtpRelaySendOutcome::Rejected),
+                Err(_) => Some(RtpRelaySendOutcome::NotDelivered { deferred: false }),
             };
             if let Some(outcome) = outcome {
                 target.fire_relay_send_result(ssrc, payload_type, outcome);
@@ -2416,7 +2416,7 @@ mod tests {
                 self.relay.lock().push((ssrc, pt, outcome));
                 if matches!(
                     outcome,
-                    RtpRelaySendOutcome::DeferredWritten(_) | RtpRelaySendOutcome::DeferredWriteFailed
+                    RtpRelaySendOutcome::Sent { deferred: true, .. } | RtpRelaySendOutcome::NotDelivered { deferred: true }
                 ) {
                     self.ready.notify_one();
                 }
@@ -2464,7 +2464,7 @@ mod tests {
         source.feed_packet(packet(1), peer_addr).await;
         assert_eq!(
             &*target_events.relay.lock(),
-            &[(777, 8, RtpRelaySendOutcome::Written(32))]
+            &[(777, 8, RtpRelaySendOutcome::Sent { bytes: 32, deferred: false })]
         );
         let mut raw = [0; 64];
         let (size, _) = tokio::time::timeout(
@@ -2489,8 +2489,8 @@ mod tests {
         assert_eq!(
             &*target_events.relay.lock(),
             &[
-                (777, 8, RtpRelaySendOutcome::Written(32)),
-                (777, 8, RtpRelaySendOutcome::Rejected),
+                (777, 8, RtpRelaySendOutcome::Sent { bytes: 32, deferred: false }),
+                (777, 8, RtpRelaySendOutcome::NotDelivered { deferred: false }),
             ]
         );
         complete.send(Ok(())).unwrap();
@@ -2507,10 +2507,10 @@ mod tests {
         assert_eq!(
             &*target_events.relay.lock(),
             &[
-                (777, 8, RtpRelaySendOutcome::Written(32)),
-                (777, 8, RtpRelaySendOutcome::Rejected),
-                (777, 8, RtpRelaySendOutcome::DeferredWritten(32)),
-                (777, 8, RtpRelaySendOutcome::DeferredWriteFailed),
+                (777, 8, RtpRelaySendOutcome::Sent { bytes: 32, deferred: false }),
+                (777, 8, RtpRelaySendOutcome::NotDelivered { deferred: false }),
+                (777, 8, RtpRelaySendOutcome::Sent { bytes: 32, deferred: true }),
+                (777, 8, RtpRelaySendOutcome::NotDelivered { deferred: true }),
             ]
         );
         assert!(target_events.awaited.lock().is_empty());
@@ -4443,7 +4443,8 @@ mod tests {
 
         let audio_enabled = Arc::new(AtomicBool::new(true));
         let audio_timeline = OutboundTimeline::new(1111, 48_000, 0, 0);
-        source.bridge_audio_rewrite_rules_with_gate(
+        source.bridge_media_rewrite_rules_with_gate(
+            MediaKind::Audio,
             audio_target.clone(),
             RtpRewriteBridgeOptions { strip_extensions: true },
             vec![RtpRewriteRule {

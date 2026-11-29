@@ -149,18 +149,13 @@ fn can_reach(socket: Option<&IceSocketWrapper>, addr: SocketAddr) -> bool {
 pub(crate) enum TrySendOutcome {
     Written(usize),
     Deferred,
-    /// Only constructed in non-test simulator builds
-    /// (see `try_send_with_outcome`); test builds never inject on the relay
-    /// fast-path so relay-outcome assertions stay deterministic.
-    #[allow(dead_code)]
-    SimulatedDrop,
 }
 
 impl TrySendOutcome {
     fn reported_bytes(self, datagram_len: usize) -> usize {
         match self {
             Self::Written(bytes) => bytes,
-            Self::Deferred | Self::SimulatedDrop => datagram_len,
+            Self::Deferred => datagram_len,
         }
     }
 }
@@ -769,19 +764,13 @@ impl IceConn {
         buf: &[u8],
         observe_deferred: impl FnOnce() -> Option<DeferredSendResult>,
     ) -> RtcResult<TrySendOutcome> {
-        // Deliberately no `should_drop_packet()` here in test builds. The
-        // relay fast-path must never suspend on send, and a process-global
-        // loss injection at this point races with parallel tests: while the
-        // ICE packet-loss tests hold the global rate, concurrent
-        // relay-outcome assertions observe SimulatedDrop instead of Written
-        // and fail intermittently. Loss simulation stays on the incoming
-        // path (`handle_packet`) and the blocking/async send variants, which
-        // the relay fast-path tests do not traverse. Non-test simulator
-        // builds keep it for fault-injection fidelity.
-        #[cfg(all(feature = "simulator", not(test)))]
-        if should_drop_packet() {
-            return Ok(TrySendOutcome::SimulatedDrop);
-        }
+        // The relay fast-path never consults the packet-loss simulator: a
+        // process-global injection at this point raced with parallel tests
+        // (relay-outcome assertions observed drops instead of writes), and
+        // `TrySendOutcome` must not carry test-only variants into builds
+        // without the simulator feature. Loss simulation stays on the
+        // incoming path (`handle_packet`) and the blocking/async send
+        // variants.
         let socket = self.socket_rx.borrow().clone();
         let socket = if let Some(socket) = socket {
             socket

@@ -183,40 +183,52 @@ pub(crate) const MAX_STUN_MESSAGE: usize = 1500;
 #[cfg(any(test, feature = "simulator"))]
 static PACKET_LOSS_RATE: AtomicU32 = AtomicU32::new(u32::MAX);
 
-pub(crate) fn should_drop_packet() -> bool {
-    #[cfg(not(any(test, feature = "simulator")))]
-    return false;
-
-    #[cfg(any(test, feature = "simulator"))]
-    {
-        let mut rate = PACKET_LOSS_RATE.load(Ordering::Relaxed);
-        if rate == u32::MAX {
-            #[cfg(feature = "std")]
-            {
-                rate = std::env::var("RUSTRTC_PACKET_LOSS")
-                    .ok()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .map(|f| (f * 100.0) as u32)
-                    .unwrap_or(0);
-            }
-            #[cfg(not(feature = "std"))]
-            {
-                rate = 0;
-            }
-            PACKET_LOSS_RATE.store(rate, Ordering::Relaxed);
+/// The process-global packet-loss rate (1/10000ths): env-backed, cached in
+/// `PACKET_LOSS_RATE`. Only consulted when a transport/connection has no
+/// per-instance override.
+#[cfg(any(test, feature = "simulator"))]
+pub(crate) fn resolved_global_loss_rate() -> u32 {
+    let mut rate = PACKET_LOSS_RATE.load(Ordering::Relaxed);
+    if rate == u32::MAX {
+        #[cfg(feature = "std")]
+        {
+            rate = std::env::var("RUSTRTC_PACKET_LOSS")
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok())
+                .map(|f| (f * 100.0) as u32)
+                .unwrap_or(0);
         }
-
-        if rate == 0 {
-            return false;
+        #[cfg(not(feature = "std"))]
+        {
+            rate = 0;
         }
-
-        let rand_val = random_u32() % 10000;
-        let drop = rand_val < rate;
-        if drop {
-            trace!("SIMULATOR: Dropping packet (rate={}%)", rate as f64 / 100.0);
-        }
-        drop
+        PACKET_LOSS_RATE.store(rate, Ordering::Relaxed);
     }
+    rate
+}
+
+/// Rolls the dice for one packet at `rate` (1/10000ths). `rate == 0` never drops.
+#[cfg(any(test, feature = "simulator"))]
+fn drop_for_rate(rate: u32) -> bool {
+    if rate == 0 {
+        return false;
+    }
+    let rand_val = random_u32() % 10000;
+    let drop = rand_val < rate;
+    if drop {
+        trace!("SIMULATOR: Dropping packet (rate={}%)", rate as f64 / 100.0);
+    }
+    drop
+}
+
+#[cfg(not(any(test, feature = "simulator")))]
+pub(crate) fn should_drop_packet() -> bool {
+    false
+}
+
+#[cfg(any(test, feature = "simulator"))]
+pub(crate) fn should_drop_packet() -> bool {
+    drop_for_rate(resolved_global_loss_rate())
 }
 
 /// Simulator hook: delay STUN Binding responses so a nominally fast path can
@@ -330,6 +342,11 @@ pub(crate) struct IceTransportInner {
     _selected_pair_rx_keeper: watch::Receiver<Option<IceCandidatePair>>,
     /// Reference epoch used to interpret `last_received_nanos`.
     created_at: Instant,
+    /// Test/simulator-only packet-loss injection for THIS transport, in
+    /// 1/10000ths (`u32::MAX` = follow the global/env settings). Scoped per
+    /// transport so parallel tests injecting loss cannot affect each other.
+    #[cfg(any(test, feature = "simulator"))]
+    loss_permille10k: AtomicU32,
     /// Nanoseconds since `created_at` when the most recent packet arrived.
     /// Stored atomically so the per-packet receive path records the timestamp
     /// without taking a mutex.
@@ -1461,6 +1478,8 @@ impl IceTransport {
             selected_pair_notifier: selected_pair_tx,
             _selected_pair_rx_keeper: selected_pair_rx,
             created_at: Instant::now(),
+            #[cfg(any(test, feature = "simulator"))]
+            loss_permille10k: AtomicU32::new(u32::MAX),
             last_received_nanos: AtomicU64::new(0),
             candidate_tx: candidate_tx.clone(),
             cmd_tx,
@@ -1577,6 +1596,17 @@ impl IceTransport {
 
     pub fn gather_state(&self) -> IceGathererState {
         self.inner.gatherer.state()
+    }
+
+    /// Test/simulator-only: inject packet loss (1/10000ths) on this
+    /// transport's incoming path. Scoped to the transport so parallel tests
+    /// cannot inject loss into each other.
+    #[cfg(any(test, feature = "simulator"))]
+    pub fn set_packet_loss_permille10k(&self, rate: u32) {
+        #[cfg(any(test, feature = "simulator"))]
+        self.inner.loss_permille10k.store(rate, Ordering::Relaxed);
+        #[cfg(not(any(test, feature = "simulator")))]
+        let _ = (self, rate);
     }
 
     pub fn role(&self) -> IceRole {
@@ -3484,9 +3514,15 @@ async fn handle_packet(
     sender: IceSocketWrapper,
     marshal_buf: &mut Vec<u8>,
 ) {
-    if should_drop_packet() {
+    #[cfg(any(test, feature = "simulator"))]
+    if drop_for_rate(match inner.loss_permille10k.load(Ordering::Relaxed) {
+        u32::MAX => resolved_global_loss_rate(),
+        rate => rate,
+    }) {
         return;
     }
+    #[cfg(not(any(test, feature = "simulator")))]
+    let _ = inner;
     let addr = crate::transports::canonical_addr(addr);
     inner.last_received_nanos.store(
         inner.created_at.elapsed().as_nanos() as u64,
