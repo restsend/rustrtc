@@ -278,7 +278,6 @@ impl Default for LocalOutboundStats {
 #[derive(Default)]
 struct InboundStreams {
     streams: BTreeMap<u32, LocalInboundStats>,
-    last_audio: Option<u32>,
 }
 
 #[derive(Default)]
@@ -457,46 +456,20 @@ impl StatsCollector {
         }
     }
 
-    pub(crate) fn inbound_audio_stats(&self) -> Option<crate::stats::InboundAudioStats> {
-        let inbound = self.local_inbound.lock();
-        let ssrc = inbound.last_audio?;
-        let stats = inbound.streams.get(&ssrc)?;
-        Some(crate::stats::InboundAudioStats {
-            ssrc,
-            packets_received: stats.packets_received,
-            packets_lost: stats.packets_lost(),
-            jitter: stats.jitter,
-            clock_rate: stats.clock_rate,
-        })
-    }
-
-    pub(crate) fn observe_packet(
-        &self,
-        packet: &RtpPacket,
-        clock_rate: u32,
-        audio: bool,
-    ) -> Option<RtcpPacket> {
-        if self.observe_packet_for_report(packet, clock_rate, audio) {
+    pub(crate) fn observe_packet(&self, packet: &RtpPacket, clock_rate: u32) -> Option<RtcpPacket> {
+        if self.observe_packet_for_report(packet, clock_rate) {
             self.receiver_report()
         } else {
             None
         }
     }
 
-    pub(crate) fn observe_packet_for_report(
-        &self,
-        packet: &RtpPacket,
-        clock_rate: u32,
-        audio: bool,
-    ) -> bool {
+    pub(crate) fn observe_packet_for_report(&self, packet: &RtpPacket, clock_rate: u32) -> bool {
         let size = Self::packet_size(packet);
         let now = Instant::now();
         {
             let mut inbound = self.local_inbound.lock();
             evict_stale_ssrcs(&mut inbound.streams, |v| v.last_seen);
-            if audio && inbound.last_audio != Some(packet.header.ssrc) {
-                inbound.last_audio = Some(packet.header.ssrc);
-            }
             let stats = inbound.streams.entry(packet.header.ssrc).or_default();
             stats.bytes_received += size;
             stats.update(
@@ -605,7 +578,7 @@ impl RtpReceiverInterceptor for StatsCollector {
         _src_addr: core::net::SocketAddr,
         _local_addr: core::net::SocketAddr,
     ) -> Option<RtcpPacket> {
-        self.observe_packet(packet, 90000, false)
+        self.observe_packet(packet, 90000)
     }
 }
 
@@ -758,42 +731,40 @@ mod tests {
     }
 
     #[test]
-    fn audio_snapshot_excludes_video_and_keeps_source_loss_and_clock() {
+    fn inbound_rows_keep_per_source_loss_and_clock() {
         let collector = StatsCollector::new();
-        let observe = |ssrc, seq, rate, audio| {
+        let observe = |ssrc: u32, seq: u16, rate: u32| {
             let packet = RtpPacket::new(
                 crate::rtp::RtpHeader::new(96, seq, u32::from(seq) * 160, ssrc),
                 vec![1; 20],
             );
-            collector.observe_packet(&packet, rate, audio);
+            collector.observe_packet(&packet, rate);
         };
-        observe(1, 1, 90_000, false);
-        assert!(collector.inbound_audio_stats().is_none());
-        observe(100, 4, 8000, true);
-        observe(100, 6, 8000, true);
-        observe(1, 2, 90_000, false);
-        let audio = collector.inbound_audio_stats().unwrap();
-        assert_eq!(
-            (
-                audio.ssrc,
-                audio.packets_received,
-                audio.packets_lost,
-                audio.clock_rate
-            ),
-            (100, 2, 1, 8000)
-        );
-        observe(200, 80, 48_000, true);
-        let next = collector.inbound_audio_stats().unwrap();
-        assert_eq!(
-            (
-                next.ssrc,
-                next.packets_received,
-                next.packets_lost,
-                next.clock_rate
-            ),
-            (200, 1, 0, 48_000)
-        );
-        assert_eq!(collector.collect().unwrap().len(), 3);
+        observe(1, 1, 90_000);
+        observe(100, 4, 8000);
+        observe(100, 6, 8000);
+        observe(1, 2, 90_000);
+        observe(200, 80, 48_000);
+        let report = collector.collect().unwrap();
+        let row = |ssrc: u32| -> std::collections::BTreeMap<String, serde_json::Value> {
+            report
+                .iter()
+                .find(|e| {
+                    matches!(e.kind, crate::stats::StatsKind::InboundRtp)
+                        && e.values.get("ssrc") == Some(&serde_json::json!(ssrc))
+                })
+                .map(|e| e.values.clone())
+                .expect("inbound row")
+        };
+        // SSRC 100: 4 -> 6 skips seq 5 (one lost packet), clock 8000.
+        let audio = row(100);
+        assert_eq!(audio["packetsReceived"], serde_json::json!(2));
+        assert_eq!(audio["packetsLost"], serde_json::json!(1));
+        // SSRC 200 @48k: fresh source, no loss, clock follows the stream.
+        let next = row(200);
+        assert_eq!(next["packetsReceived"], serde_json::json!(1));
+        assert_eq!(next["packetsLost"], serde_json::json!(0));
+        assert_eq!(report.len(), 3);
     }
 
     #[tokio::test]
@@ -877,7 +848,7 @@ mod tests {
             header.sequence_number = seq;
             header.timestamp = seq as u32 * 160;
             let packet = RtpPacket::new(header.clone(), vec![0u8; 160]);
-            report = report.or(collector.observe_packet(&packet, 8000, true));
+            report = report.or(collector.observe_packet(&packet, 8000));
         }
         let report = report.expect("an RR");
         match &report {
@@ -907,7 +878,7 @@ mod tests {
             header.sequence_number = seq;
             header.timestamp = seq as u32 * 160;
             let packet = RtpPacket::new(header.clone(), vec![0u8; 160]);
-            report = report.or(collector.observe_packet(&packet, 8000, true));
+            report = report.or(collector.observe_packet(&packet, 8000));
         }
         // Our first outbound packet registers the sender SSRC.
         let mut out_header = crate::rtp::RtpHeader::new(8, 1, 0, 4242);
@@ -921,7 +892,7 @@ mod tests {
         header.timestamp = 50 * 160;
         let packet = RtpPacket::new(header.clone(), vec![0u8; 160]);
         assert!(
-            collector.observe_packet(&packet, 8000, true).is_none(),
+            collector.observe_packet(&packet, 8000).is_none(),
             "we send: our SRs report, no RR"
         );
         // Our sender stops for two intervals (real time: the platform
@@ -930,7 +901,7 @@ mod tests {
         header.sequence_number = 51;
         header.timestamp = 51 * 160;
         let packet = RtpPacket::new(header, vec![0u8; 160]);
-        report = report.or(collector.observe_packet(&packet, 8000, true));
+        report = report.or(collector.observe_packet(&packet, 8000));
         match report {
             Some(RtcpPacket::ReceiverReport(rr)) => {
                 assert_eq!(rr.sender_ssrc, 4242, "fallback to the outbound SSRC");
