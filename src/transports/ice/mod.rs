@@ -1602,7 +1602,7 @@ impl IceTransport {
     /// transport's incoming path. Scoped to the transport so parallel tests
     /// cannot inject loss into each other.
     #[cfg(any(test, feature = "simulator"))]
-    pub fn set_packet_loss_permille10k(&self, rate: u32) {
+    pub(crate) fn set_packet_loss_permille10k(&self, rate: u32) {
         #[cfg(any(test, feature = "simulator"))]
         self.inner.loss_permille10k.store(rate, Ordering::Relaxed);
         #[cfg(not(any(test, feature = "simulator")))]
