@@ -313,8 +313,13 @@ pub trait RtpObserver: Send + Sync {
     fn on_source_change(&self, _change: &SourceChange) {}
 }
 
-const RTP_RECEIVER_SAMPLE_CAPACITY: usize = 64;
-const RTP_RECEIVER_PACKET_CAPACITY: usize = 64;
+// A stalled consumer can see more than 64 audio packets arrive together.
+fn receiver_queue_capacity(kind: crate::media::MediaKind) -> usize {
+    match kind {
+        crate::media::MediaKind::Audio => 128,
+        crate::media::MediaKind::Video => 64,
+    }
+}
 
 /// Minimum interval before the same primary sequence may be retransmitted again
 /// in response to duplicate NACK reports (browser retry bursts).
@@ -8717,7 +8722,8 @@ impl RtpReceiverBuilder {
             MediaKind::Video => crate::media::frame::MediaKind::Video,
             _ => crate::media::frame::MediaKind::Audio,
         };
-        let (source, track, feedback_rx) = sample_track(media_kind, RTP_RECEIVER_SAMPLE_CAPACITY);
+        let (source, track, feedback_rx) =
+            sample_track(media_kind, receiver_queue_capacity(media_kind));
 
         let params = match self.kind {
             MediaKind::Audio => RtpCodecParameters {
@@ -8791,7 +8797,8 @@ impl RtpReceiver {
             MediaKind::Video => crate::media::frame::MediaKind::Video,
             _ => crate::media::frame::MediaKind::Audio, // Fallback or panic
         };
-        let (source, track, feedback_rx) = sample_track(media_kind, RTP_RECEIVER_SAMPLE_CAPACITY);
+        let (source, track, feedback_rx) =
+            sample_track(media_kind, receiver_queue_capacity(media_kind));
 
         let params = match kind {
             MediaKind::Audio => RtpCodecParameters {
@@ -8841,7 +8848,7 @@ impl RtpReceiver {
 
     pub fn add_simulcast_track(self: &Arc<Self>, rid: String) -> Arc<SampleStreamTrack> {
         let (source, track, feedback_rx) =
-            sample_track(self.track.kind(), RTP_RECEIVER_SAMPLE_CAPACITY);
+            sample_track(self.track.kind(), receiver_queue_capacity(self.track.kind()));
         let source = Arc::new(source);
         let feedback_rx = Arc::new(sync::AsyncMutex::new(feedback_rx));
         let simulcast_ssrc = Arc::new(Mutex::new(None));
@@ -8851,7 +8858,8 @@ impl RtpReceiver {
         if let Some(tx) = runner_tx {
             let transport = self.transport.lock().clone();
             if let Some(transport) = transport {
-                let (packet_tx, packet_rx) = mpsc::channel(RTP_RECEIVER_PACKET_CAPACITY);
+                let (packet_tx, packet_rx) =
+                    mpsc::channel(receiver_queue_capacity(self.track.kind()));
                 transport.register_rid_listener(rid.clone(), packet_tx.clone());
                 transport.register_reception_stats(packet_tx, Arc::downgrade(self));
 
@@ -9152,7 +9160,7 @@ impl RtpReceiver {
         let mut initial_tracks = Vec::new();
 
         // Main track
-        let (tx, rx) = mpsc::channel(RTP_RECEIVER_PACKET_CAPACITY);
+        let (tx, rx) = mpsc::channel(receiver_queue_capacity(self.track.kind()));
         let ssrc = *self.ssrc.lock();
         if ssrc != 0 {
             transport.register_listener_sync(ssrc, tx.clone());
@@ -9207,7 +9215,7 @@ impl RtpReceiver {
         // Simulcast tracks
         let tracks_guard = self.simulcast_tracks.lock();
         for (rid, (source, _, feedback_rx, simulcast_ssrc)) in tracks_guard.iter() {
-            let (tx, rx) = mpsc::channel(RTP_RECEIVER_PACKET_CAPACITY);
+            let (tx, rx) = mpsc::channel(receiver_queue_capacity(self.track.kind()));
             transport.register_rid_listener(rid.clone(), tx.clone());
             transport.register_reception_stats(tx, Arc::downgrade(self));
             initial_tracks.push(ReceiverCommand::AddTrack {
@@ -17573,6 +17581,29 @@ a=mid:0
             1,
             "Should reuse the offer transceiver, not create a second one"
         );
+    }
+
+    #[tokio::test]
+    async fn paused_audio_consumer_keeps_the_order_of_a_coalesced_burst() {
+        use crate::media::AudioStreamTrack;
+
+        let receiver = RtpReceiver::new(MediaKind::Audio, 1, Vec::new());
+        for seq in 0..69 {
+            receiver
+                .source
+                .send_audio(crate::media::AudioFrame {
+                    sequence_number: Some(seq),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        assert_eq!(receiver.track.drop_count(), 0);
+        for seq in 0..69 {
+            assert_eq!(
+                receiver.track.recv_audio().await.unwrap().sequence_number,
+                Some(seq)
+            );
+        }
     }
 
     #[tokio::test]

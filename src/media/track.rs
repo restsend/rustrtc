@@ -190,15 +190,20 @@ impl SampleStreamSource {
         };
 
         // Queue full: try drop-oldest under a short critical section.
-        let _pop_guard = match self.pop_lock.try_lock() {
-            Some(guard) => guard,
-            None => return Ok(()),
+        let Some(_pop_guard) = self.pop_lock.try_lock() else {
+            self.increment_drop_count();
+            return Ok(());
         };
 
-        let _ = self.queue.pop();
-        if self.queue.push(sample).is_ok() {
-            self.notify.notify_one();
+        // A consumer may have freed space since the first push. With both
+        // locks held, evict exactly one sample only if the queue is still full.
+        if let Err(sample) = self.queue.push(sample) {
+            let _ = self.queue.pop();
+            self.increment_drop_count();
+            let inserted = self.queue.push(sample);
+            debug_assert!(inserted.is_ok());
         }
+        self.notify.notify_one();
 
         Ok(())
     }
@@ -282,7 +287,7 @@ impl SampleStreamSource {
         while self.queue.pop().is_some() {}
     }
 
-    /// Increments the drop count (called by RtpReceiver when depacketizer drops frames).
+    /// Records a depacketizer drop or a sample lost on a full track queue.
     pub fn increment_drop_count(&self) {
         self.drop_count.fetch_add(1, Ordering::Relaxed);
     }
@@ -859,6 +864,7 @@ mod tests {
 
         let recv = track.recv_audio().await.unwrap();
         assert_eq!(recv.data, second.data);
+        assert_eq!(track.drop_count(), 1);
     }
 
     #[tokio::test]
@@ -871,6 +877,7 @@ mod tests {
         source
             .send_audio(AudioFrame::default())
             .expect("send should not block while receiver lock is held");
+        assert_eq!(source.drop_count(), 1);
     }
 
     #[tokio::test]
