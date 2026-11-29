@@ -175,6 +175,25 @@ impl RtpRewriteRule {
 /// wall-clock step); pass the SSRC's sender timeline for other clocks.
 const UNSHARED_CLOCK_RATE: u32 = 8000;
 
+struct PreparedRewriteRule {
+    rule: RtpRewriteRule,
+    // A complete MID extension block for packets without retained source extensions.
+    mid_block: Option<crate::rtp::RtpHeaderExtension>,
+}
+
+impl From<RtpRewriteRule> for PreparedRewriteRule {
+    fn from(rule: RtpRewriteRule) -> Self {
+        let mut header = crate::rtp::RtpHeader::new(0, 0, 0, 0);
+        if let (Some(id), Some(mid)) = (rule.sdes_mid_extension_id, &rule.sdes_mid) {
+            let _ = header.set_extension(id, mid.as_bytes());
+        }
+        Self {
+            rule,
+            mid_block: header.extension,
+        }
+    }
+}
+
 struct RewriteBridge {
     /// Destination, held **weakly**: a bridge must not keep a closed
     /// destination transport (and the TWCC flush loop it keeps alive) alive
@@ -183,7 +202,7 @@ struct RewriteBridge {
     /// packet; a dead destination uninstalls the bridge.
     target: Weak<RtpTransport>,
     options: RtpRewriteBridgeOptions,
-    rules: Vec<RtpRewriteRule>,
+    rules: Vec<PreparedRewriteRule>,
     forwarding_enabled: Option<Arc<AtomicBool>>,
     /// Outgoing timeline per destination SSRC: the ones handed in by the
     /// caller (shared with that SSRC's sender), plus ones created on first
@@ -202,7 +221,7 @@ impl RewriteBridge {
         Self {
             target: Arc::downgrade(&target),
             options,
-            rules,
+            rules: rules.into_iter().map(PreparedRewriteRule::from).collect(),
             forwarding_enabled: None,
             timelines: timelines.into_iter().map(|t| (t.ssrc(), t)).collect(),
         }
@@ -210,32 +229,41 @@ impl RewriteBridge {
 
     /// Exact primary and RTX PTs take precedence over the catch-all.
     fn rule_for(
-        rules: &[RtpRewriteRule],
+        rules: &[PreparedRewriteRule],
         raw_pt: u8,
-    ) -> Option<(&RtpRewriteRule, Option<&RtpRtxRewrite>)> {
-        if let Some(rule) = rules.iter().find(|rule| rule.match_payload_type == Some(raw_pt)) {
-            return Some((rule, None));
+    ) -> Option<(&PreparedRewriteRule, Option<&RtpRtxRewrite>)> {
+        if let Some(prepared) = rules
+            .iter()
+            .find(|prepared| prepared.rule.match_payload_type == Some(raw_pt))
+        {
+            return Some((prepared, None));
         }
         rules
             .iter()
-            .find_map(|rule| {
-                let repair = rule.rtx.as_ref().filter(|rtx| rtx.source_payload_type == raw_pt)?;
-                Some((rule, Some(repair)))
+            .find_map(|prepared| {
+                let repair = prepared
+                    .rule
+                    .rtx
+                    .as_ref()
+                    .filter(|rtx| rtx.source_payload_type == raw_pt)?;
+                Some((prepared, Some(repair)))
             })
             .or_else(|| {
                 rules
                     .iter()
-                    .find(|rule| rule.match_payload_type.is_none())
-                    .map(|rule| (rule, None))
+                    .find(|prepared| prepared.rule.match_payload_type.is_none())
+                    .map(|prepared| (prepared, None))
             })
     }
 
     /// Rewrite a primary packet or its negotiated repair. Returns false when
     /// there is no route or the repair falls outside the active primary run.
     fn rewrite_packet(&mut self, packet: &mut RtpPacket) -> bool {
-        let Some((rule, repair)) = Self::rule_for(&self.rules, packet.header.payload_type) else {
+        let Some((prepared, repair)) = Self::rule_for(&self.rules, packet.header.payload_type)
+        else {
             return false;
         };
+        let rule = &prepared.rule;
         // An RTX header belongs to the incoming repair SSRC. Rebuild the
         // destination MID and TWCC rather than forwarding source extension IDs.
         if self.options.strip_extensions || repair.is_some() {
@@ -290,7 +318,9 @@ impl RewriteBridge {
         // Source extensions may have been stripped above. The destination's
         // negotiated MID is independent of those source extensions: bundled
         // SIP peers (e.g. Linphone), as well as WebRTC peers, need it to demux.
-        if let (Some(ext_id), Some(mid)) = (rule.sdes_mid_extension_id, &rule.sdes_mid) {
+        if packet.header.extension.is_none() {
+            packet.header.extension = prepared.mid_block.clone();
+        } else if let (Some(ext_id), Some(mid)) = (rule.sdes_mid_extension_id, &rule.sdes_mid) {
             let _ = packet.header.set_extension(ext_id, mid.as_bytes());
         }
         true
@@ -1774,6 +1804,49 @@ impl RtpTransport {
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
+
+    #[tokio::test]
+    async fn rewrite_reuses_negotiated_mid_block_after_source_extensions_are_removed() {
+        let (_socket_tx, socket_rx) = tokio::sync::watch::channel(None);
+        let target = Arc::new(RtpTransport::new(
+            IceConn::new(socket_rx, "127.0.0.1:9000".parse().unwrap(), None),
+            false,
+        ));
+        let rule = RtpRewriteRule {
+            match_payload_type: Some(9),
+            out_ssrc: 100,
+            out_payload_type: None,
+            sdes_mid_extension_id: Some(4),
+            sdes_mid: Some("0".into()),
+            rtx: None,
+        };
+        for strip_extensions in [false, true] {
+            let mut bridge = RewriteBridge::new(
+                target.clone(),
+                RtpRewriteBridgeOptions { strip_extensions },
+                vec![rule.clone()],
+                Vec::new(),
+            );
+            let mut rewrite = |sequence: u16| {
+                let mut packet = RtpPacket::new(
+                    crate::rtp::RtpHeader::new(9, sequence, u32::from(sequence) * 160, 42),
+                    vec![1],
+                );
+                if strip_extensions {
+                    packet.header.set_extension(1, b"source").unwrap();
+                }
+                assert!(bridge.rewrite_packet(&mut packet));
+                packet.header.extension.unwrap()
+            };
+            let first = rewrite(1);
+            let second = rewrite(2);
+            assert_eq!(first.profile, 0xBEDE);
+            assert_eq!(first.data.as_ref(), &[0x40, b'0', 0, 0]);
+            assert_eq!(second, first);
+            assert_eq!(second.data.as_ptr(), first.data.as_ptr());
+        }
+    }
+
     #[test]
     fn rewrite_strips_source_extensions_but_stamps_negotiated_mid() {
         for strip_extensions in [false, true] {
@@ -1794,6 +1867,7 @@ mod tests {
                     sdes_mid: mid.map(str::to_string),
                     rtx: None,
                 })
+                .map(PreparedRewriteRule::from)
                 .collect(),
                 forwarding_enabled: None,
                 timelines: BTreeMap::new(),
@@ -1840,7 +1914,8 @@ mod tests {
                     },
                     sequence: sequence.clone(),
                 }),
-            }],
+            }
+            .into()],
             forwarding_enabled: None,
             timelines: [(100, timeline.clone())].into(),
         };
