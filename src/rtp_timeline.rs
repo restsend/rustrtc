@@ -37,6 +37,7 @@ const PLAYBACK_GAP: Duration = Duration::from_millis(200);
 #[derive(Clone, Copy, Debug)]
 struct Anchor {
     ssrc: u32,
+    relay_route: Option<u64>,
     seq_offset: u16,
     nack_span: u16,
     in_ts: u32,
@@ -48,6 +49,7 @@ struct State {
     clock_rate: u32,
     ptime: Duration,
     cur_seq: u16,
+    seq_position: u64,
     cur_ts: u32,
     /// Monotonic instant when `cur_ts` last moved forward.
     cur_ts_at: Instant,
@@ -61,6 +63,7 @@ impl State {
 
     fn push(&mut self, ticks: u32) -> (u16, u32) {
         self.cur_seq = self.cur_seq.wrapping_add(1);
+        self.seq_position += 1;
         self.cur_ts = self.cur_ts.wrapping_add(ticks);
         self.cur_ts_at = Instant::now();
         (self.cur_seq, self.cur_ts)
@@ -85,6 +88,7 @@ impl OutboundTimeline {
                 clock_rate,
                 ptime: DEFAULT_PTIME,
                 cur_seq: initial_seq,
+                seq_position: 0,
                 cur_ts: initial_ts,
                 cur_ts_at: Instant::now(),
                 anchor: None,
@@ -132,6 +136,7 @@ impl OutboundTimeline {
         let mut state = self.state.lock();
         state.anchor = None;
         state.cur_seq = state.cur_seq.wrapping_add(1);
+        state.seq_position += 1;
         packet.header.ssrc = self.ssrc;
         packet.header.sequence_number = state.cur_seq;
     }
@@ -144,7 +149,27 @@ impl OutboundTimeline {
     /// current SSRC that would map before the start of the active run (caller
     /// should drop it without re-anchoring).
     pub fn write_peer(&self, packet: &mut crate::rtp::RtpPacket, in_clock: u32) -> bool {
-        self.write_peer_packet(packet, in_clock, Some(packet.header.sequence_number))
+        self.write_relay(packet, in_clock, None).is_some()
+    }
+
+    /// The position and number of new slots allocated to a relayed packet.
+    /// A reordered packet uses an existing position and allocates zero slots.
+    pub(crate) fn write_relay(
+        &self,
+        packet: &mut crate::rtp::RtpPacket,
+        in_clock: u32,
+        relay_route: Option<u64>,
+    ) -> Option<(u64, u16)> {
+        self.write_peer_packet(
+            packet,
+            in_clock,
+            Some(packet.header.sequence_number),
+            relay_route,
+        )
+    }
+
+    pub(crate) fn relay_position(&self) -> u64 {
+        self.state.lock().seq_position
     }
 
     pub(crate) fn write_unsequenced_video(
@@ -152,7 +177,7 @@ impl OutboundTimeline {
         packet: &mut crate::rtp::RtpPacket,
         in_clock: u32,
     ) -> bool {
-        self.write_peer_packet(packet, in_clock, None)
+        self.write_peer_packet(packet, in_clock, None, None).is_some()
     }
 
     fn write_peer_packet(
@@ -160,7 +185,8 @@ impl OutboundTimeline {
         packet: &mut crate::rtp::RtpPacket,
         in_clock: u32,
         source_sequence: Option<u16>,
-    ) -> bool {
+        relay_route: Option<u64>,
+    ) -> Option<(u64, u16)> {
         let mut state = self.state.lock();
         let out_clock = state.clock_rate;
         let ssrc = packet.header.ssrc;
@@ -175,6 +201,7 @@ impl OutboundTimeline {
         let max_step = state.ticks(MAX_TS_STEP);
         if let Some(mut anchor) = state.anchor
             && anchor.ssrc == ssrc
+            && anchor.relay_route == relay_route
         {
             let out_seq = seq.wrapping_add(anchor.seq_offset);
             let (out_ts, exact) = if in_clock == out_clock {
@@ -194,10 +221,11 @@ impl OutboundTimeline {
                 if dseq < 0 && dseq.unsigned_abs() > anchor.nack_span {
                     // Late packet from before this run's anchor: drop it rather
                     // than reusing an earlier run's sequence or re-anchoring.
-                    return false;
+                    return None;
                 }
                 if dseq > 0 {
                     state.cur_seq = out_seq;
+                    state.seq_position += dseq as u64;
                     anchor.nack_span = (anchor.nack_span + dseq as u16).min(SEQ_REORDER_WINDOW);
                 }
                 if dts > 0 {
@@ -212,7 +240,8 @@ impl OutboundTimeline {
                 packet.header.ssrc = self.ssrc;
                 packet.header.sequence_number = out_seq;
                 packet.header.timestamp = out_ts;
-                return true;
+                let position = state.seq_position.saturating_add_signed(i64::from(dseq.min(0)));
+                return Some((position, dseq.max(0) as u16));
             }
         }
 
@@ -221,6 +250,7 @@ impl OutboundTimeline {
         let (out_seq, out_ts) = state.push(step);
         state.anchor = Some(Anchor {
             ssrc,
+            relay_route,
             seq_offset: out_seq.wrapping_sub(seq),
             nack_span: 0,
             in_ts: ts,
@@ -229,7 +259,7 @@ impl OutboundTimeline {
         packet.header.ssrc = self.ssrc;
         packet.header.sequence_number = out_seq;
         packet.header.timestamp = out_ts;
-        true
+        Some((state.seq_position, 1))
     }
 
     /// Advance generated audio by one `ptime` interval in place, catching up by
