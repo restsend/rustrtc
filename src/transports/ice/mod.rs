@@ -5553,7 +5553,15 @@ impl IceGatherer {
 
         #[cfg(feature = "std")]
         {
-            let socket = Arc::new(crate::transports::bind_udp(addr)?);
+            // Tokio registers the socket with the current reactor during bind.
+            let socket = {
+                let _media = self
+                    .config
+                    .runtime_handle
+                    .as_ref()
+                    .map(|worker| worker.enter());
+                Arc::new(crate::transports::bind_udp(addr)?)
+            };
             self.sockets.lock().push(socket.clone());
             Ok(IceSocketWrapper::Udp(socket))
         }
@@ -6756,6 +6764,40 @@ mod bind_socket_retry_tests {
         config.rtp_start_port = Some(start);
         config.rtp_end_port = Some(end);
         IceGatherer::new(config, candidate_tx, socket_tx)
+    }
+
+    #[test]
+    fn udp_bound_by_signaling_is_driven_by_the_configured_media_runtime() {
+        let signaling = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let media = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut g = gatherer(0, 0);
+        g.config.runtime_handle = Some(media.handle().clone());
+        let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let IceSocketWrapper::Udp(socket) = signaling.block_on(g.bind_one(local)).unwrap() else {
+            panic!("expected native UDP socket");
+        };
+        let remote = std::net::UdpSocket::bind(local).unwrap();
+        remote
+            .send_to(b"RTP", socket.local_addr().unwrap())
+            .unwrap();
+        // The signaling reactor is stopped from this point on.
+        media.block_on(async {
+            let mut payload = [0; 3];
+            let (n, _) = tokio::time::timeout(
+                core::time::Duration::from_millis(200),
+                socket.recv_from(&mut payload),
+            )
+            .await
+            .expect("UDP I/O must progress independently of signaling")
+            .unwrap();
+            assert_eq!(&payload[..n], b"RTP");
+        });
     }
 
     /// A socket actually occupying an even port (bind_socket scans even
