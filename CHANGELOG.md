@@ -1,6 +1,30 @@
 # Changelog
 
-## 0.6.11 — 2026-11-29
+## 0.6.12 — 2026-11-30
+
+Same content as 0.6.11 minus the retracted audio-specific stats accessor:
+0.6.11 was yanked on crates.io because `inbound_audio_stats()` did not fit
+the stats API shape (media-kind-specific, last-observed-single-stream
+selection). Reception quality is available through `get_stats()`, whose
+`inbound-rtp-{ssrc}` rows are keyed by SSRC and cover audio and video alike.
+
+### Changed
+
+- **`RtpRelaySendOutcome` consolidated**: `Written`/`DeferredWritten` merge
+  into `Sent { bytes, deferred }`, `Rejected`/`DeferredWriteFailed` merge
+  into `NotDelivered { deferred }`, and the test-only `SimulatedDrop` variant
+  is gone (fault injection never surfaces in the public outcome now). The
+  `deferred` flag keeps the native-UDP vs TURN/TCP-fallback distinction.
+- **Packet-loss injection is scoped per transport** (test/simulator only):
+  `IceTransport::set_packet_loss_permille10k` targets one transport's
+  incoming path instead of a process-global rate, so loss-injection tests
+  can no longer drop packets of concurrent tests. The `RUSTRTC_PACKET_LOSS`
+  env override still applies globally when no per-transport rate is set.
+
+Everything else from the 0.6.11 cycle is unchanged — see the 0.6.11 notes
+below for the full list.
+
+## 0.6.11 — 2026-11-29 (yanked on crates.io)
 
 Media-pipeline performance and observability wave: reception reports leave the
 RTP receive path, the relay fast-path allocates less and reports per-packet
@@ -11,10 +35,6 @@ ffmpeg→browser) and three pre-existing test/feature-matrix failures fixed.
 
 ### Added
 
-- **Numeric inbound audio stats**: `StatsCollector::inbound_audio_stats()`
-  returns a typed snapshot (`InboundAudioStats`: SSRC, packets received, loss,
-  interarrival jitter in RTP clock units, clock rate) of the last negotiated
-  inbound audio SSRC; the JSON report keys are unchanged (#99).
 - **Relay send outcomes**: `RtpObserver::on_relay_send_result` reports
   per-destination `RtpRelaySendOutcome` (written / deferred written or failed /
   rejected / simulated drop), exactly once per packet (#102).
