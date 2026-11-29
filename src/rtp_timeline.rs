@@ -395,6 +395,12 @@ mod tests {
     }
 
     fn timeline() -> Arc<OutboundTimeline> {
+        // Mirror std's `TEST_CLOCK_BASE_MS` (10 s): the no_std logical clock
+        // starts at zero, so rewinding `cur_ts_at` in `advance_clock` would
+        // saturate at zero and wall-clock anchoring would never see elapsed
+        // time. The base is set idempotently, keeping parallel tests safe.
+        #[cfg(not(feature = "std"))]
+        crate::platform::time::set_now_ms(10_000);
         OutboundTimeline::new(0xA1, 8000, 999, 50_000 - 160)
     }
 

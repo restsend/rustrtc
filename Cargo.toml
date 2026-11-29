@@ -111,8 +111,12 @@ simulator = []
 # no_std (and `--no-default-features --features std`) keeps the RustCrypto
 # backend.
 srtp-ring = ["dep:ring"]
-t38 = []
-t38-interop = []
+# T.38 fax over uDTL. The endpoint binds UDP sockets and drives a tokio
+# timer, so it requires the std platform; the pure codecs (t4/wire/ifp/per)
+# stay core-only and could graduate to a separate `t38-codec` feature if a
+# no_std fax data plane is ever needed.
+t38 = ["std"]
+t38-interop = ["t38"]
 # Self-implemented DTLS transport (transports/dtls). Crypto goes through the
 # platform::crypto seam: enable `crypto-p256` for the pure-Rust backend or
 # inject one via platform::crypto::set_crypto (hardware-accelerated /

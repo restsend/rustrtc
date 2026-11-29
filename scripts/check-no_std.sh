@@ -19,6 +19,9 @@ else
 fi
 
 echo "== [3/6] cargo test --test platform_seams_* + no_std e2e --no-default-features"
+# no_std lib unit tests first: the integration suites below never exercised
+# them, which let the rtp_timeline wall-clock tests rot unnoticed.
+cargo test --lib --no-default-features
 cargo test --test platform_seams_logical --no-default-features
 cargo test --test platform_seams_injected --no-default-features
 cargo test --test platform_seams_strict --no-default-features
