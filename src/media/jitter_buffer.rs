@@ -494,12 +494,17 @@ impl JitterBuffer {
             if gap > MAX_SEQ_GAP
                 && gap < 32768
                 && !(self.bounded_reorder
-                    && self
+                    && (self
                         .samples
                         .range(..=seq)
                         .next_back()
                         .or_else(|| self.samples.last_key_value())
-                        .is_some_and(|(&prior, _)| seq.wrapping_sub(prior) <= MAX_SEQ_GAP))
+                        .is_some_and(|(&prior, _)| seq.wrapping_sub(prior) <= MAX_SEQ_GAP)
+                        || self
+                            .samples
+                            .range(seq..)
+                            .next()
+                            .is_some_and(|(&next, _)| next.wrapping_sub(seq) <= MAX_SEQ_GAP)))
             {
                 tracing::debug!(
                     last,
@@ -838,6 +843,105 @@ mod tests {
         jb.push(make_sample_with_ssrc(244, 8, 0));
         assert_eq!(get_seq(jb.pop().unwrap()), 244);
         assert_eq!(jb.stats().resets, 1);
+    }
+
+    #[test]
+    fn deep_reorder_behind_a_buffered_successor_does_not_reset() {
+        // last_delivered=100, gap_wait already holds {200}, then the deeply
+        // reordered 190 arrives: it is 10 behind the buffered 200, so the
+        // exemption must consult the successor neighbor too. (200 cannot be
+        // pushed live with last=100 — it would itself look like a restart —
+        // so the gap_wait-held state is seeded directly.)
+        let mut jb =
+            JitterBuffer::new_bounded_reorder(Duration::ZERO, Duration::from_millis(60), 200);
+        jb.push(make_sample_with_ssrc(100, 7, 1000));
+        assert_eq!(get_seq(jb.pop().unwrap()), 100);
+        jb.samples.insert(
+            200,
+            BufferedSample {
+                sample: make_sample_with_ssrc(200, 7, 1160),
+                arrival: Instant::now(),
+                control: false,
+            },
+        );
+        jb.push(make_sample_with_ssrc(190, 7, 1320));
+        assert_eq!(jb.stats().resets, 0);
+        assert_eq!(jb.samples.len(), 2);
+        assert!(jb.samples.contains_key(&190));
+        assert!(jb.samples.contains_key(&200));
+    }
+
+    #[test]
+    fn wraparound_predecessor_neighbor_within_max_seq_gap_does_not_reset() {
+        // Buffer {65535}, last delivered 65000, then 3 arrives: 3 is the
+        // wrapped successor of the buffered 65535 (distance 4), so the
+        // buffered speech must survive instead of being discarded as a
+        // stream restart.
+        let mut jb =
+            JitterBuffer::new_bounded_reorder(Duration::ZERO, Duration::from_millis(60), 200);
+        jb.push(make_sample_with_ssrc(65000, 7, 1000));
+        assert_eq!(get_seq(jb.pop().unwrap()), 65000);
+        jb.samples.insert(
+            65535,
+            BufferedSample {
+                sample: make_sample_with_ssrc(65535, 7, 1160),
+                arrival: Instant::now(),
+                control: false,
+            },
+        );
+        jb.push(make_sample_with_ssrc(3, 7, 1320));
+        assert_eq!(jb.stats().resets, 0);
+        assert_eq!(jb.samples.len(), 2);
+        assert!(jb.samples.contains_key(&3));
+        assert!(jb.samples.contains_key(&65535));
+    }
+
+    #[test]
+    fn wraparound_successor_neighbor_within_max_seq_gap_does_not_reset() {
+        // Mirror of the wrapped geometry: buffer {65535}, last delivered
+        // 60000, then 65530 arrives. Its only buffered neighbor is 5 ahead
+        // across the rollover, which only the successor exemption sees (the
+        // predecessor fallback reads 65530-65535 as a 65531 distance).
+        let mut jb =
+            JitterBuffer::new_bounded_reorder(Duration::ZERO, Duration::from_millis(60), 200);
+        jb.push(make_sample_with_ssrc(60000, 7, 1000));
+        assert_eq!(get_seq(jb.pop().unwrap()), 60000);
+        jb.samples.insert(
+            65535,
+            BufferedSample {
+                sample: make_sample_with_ssrc(65535, 7, 1160),
+                arrival: Instant::now(),
+                control: false,
+            },
+        );
+        jb.push(make_sample_with_ssrc(65530, 7, 1320));
+        assert_eq!(jb.stats().resets, 0);
+        assert_eq!(jb.samples.len(), 2);
+        assert!(jb.samples.contains_key(&65530));
+        assert!(jb.samples.contains_key(&65535));
+    }
+
+    #[test]
+    fn large_gap_far_from_buffered_neighbors_still_resets() {
+        // Negative control: 500 is far from last_delivered=100 and from the
+        // buffered 200 in both directions, so the stream-restart reset must
+        // still fire and discard the buffered sample.
+        let mut jb =
+            JitterBuffer::new_bounded_reorder(Duration::ZERO, Duration::from_millis(60), 200);
+        jb.push(make_sample_with_ssrc(100, 7, 1000));
+        assert_eq!(get_seq(jb.pop().unwrap()), 100);
+        jb.samples.insert(
+            200,
+            BufferedSample {
+                sample: make_sample_with_ssrc(200, 7, 1160),
+                arrival: Instant::now(),
+                control: false,
+            },
+        );
+        jb.push(make_sample_with_ssrc(500, 7, 1320));
+        assert_eq!(jb.stats().resets, 1);
+        assert_eq!(jb.samples.len(), 1);
+        assert!(jb.samples.contains_key(&500));
     }
 
     #[test]
