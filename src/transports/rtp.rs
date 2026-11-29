@@ -2,7 +2,7 @@ use crate::errors::{RtcError, RtcResult};
 use crate::media::gcc::GccBandwidthEstimator;
 use crate::media::twcc_feedback::TwccFeedbackGenerator;
 use crate::sdp::MediaKind;
-use crate::peer_connection::{RtpObserver, RtpReceiver};
+use crate::peer_connection::{RtpObserver, RtpReceiver, RtpRelaySendOutcome};
 use crate::platform::atomic64::AtomicU64;
 use crate::platform::sync::{Mutex, RwLock, mpsc};
 use crate::prelude::*;
@@ -10,7 +10,7 @@ use crate::rtp::{RtcpPacket, RtpPacket, is_rtcp, marshal_rtcp_packets, parse_rtc
 use crate::rtp_timeline::OutboundTimeline;
 use crate::srtp::{SrtpPacket, SrtpSession};
 use crate::transports::PacketReceiver;
-use crate::transports::ice::conn::IceConn;
+use crate::transports::ice::conn::{DeferredSendResult, IceConn, TrySendOutcome};
 use alloc::collections::VecDeque;
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
@@ -945,14 +945,21 @@ impl RtpTransport {
     /// configured remote peer address (from the underlying ICE connection).
     /// Same read-guard pattern as [`Self::fire_ingress`].
     #[inline]
-    fn fire_egress(&self, packet: &RtpPacket) {
+    fn fire_egress(&self, packet: &RtpPacket) -> bool {
         if !self.has_observers.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         let dst_addr = *self.transport.remote_addr.read();
         let observers = self.observers.read();
         for o in observers.iter() {
             o.on_egress(packet, dst_addr);
+        }
+        true
+    }
+
+    fn fire_relay_send_result(&self, ssrc: u32, payload_type: u8, outcome: RtpRelaySendOutcome) {
+        for observer in self.observers.read().iter() {
+            observer.on_relay_send_result(ssrc, payload_type, outcome);
         }
     }
 
@@ -1270,7 +1277,7 @@ impl RtpTransport {
 
         // Fire the destination's egress observer on the plaintext packet
         // (symmetric with the pre-protect hook in send_rtp).
-        target.fire_egress(&packet);
+        let observe_result = target.fire_egress(&packet);
 
         // SRTP-protect inline (sync) when the destination requires it —
         // WebRTC / SDES-SRTP targets must receive encrypted RTP.
@@ -1308,7 +1315,38 @@ impl RtpTransport {
                 packet.marshal_into(marshal_buf);
             }
         }
-        if let Err(e) = target.ice_conn().try_send(marshal_buf) {
+        let ssrc = packet.header.ssrc;
+        let payload_type = packet.header.payload_type;
+        let result = target.ice_conn().try_send_with_outcome(
+            marshal_buf,
+            || -> Option<DeferredSendResult> {
+                if !observe_result {
+                    return None;
+                }
+                let target = Arc::downgrade(&target);
+                Some(Box::new(move |result| {
+                    if let Some(target) = target.upgrade() {
+                        let outcome = match result {
+                            Ok(bytes) => RtpRelaySendOutcome::DeferredWritten(*bytes),
+                            Err(_) => RtpRelaySendOutcome::DeferredWriteFailed,
+                        };
+                        target.fire_relay_send_result(ssrc, payload_type, outcome);
+                    }
+                }))
+            },
+        );
+        if observe_result {
+            let outcome = match &result {
+                Ok(TrySendOutcome::Written(bytes)) => Some(RtpRelaySendOutcome::Written(*bytes)),
+                Ok(TrySendOutcome::SimulatedDrop) => Some(RtpRelaySendOutcome::SimulatedDrop),
+                Ok(TrySendOutcome::Deferred) => None,
+                Err(_) => Some(RtpRelaySendOutcome::Rejected),
+            };
+            if let Some(outcome) = outcome {
+                target.fire_relay_send_result(ssrc, payload_type, outcome);
+            }
+        }
+        if let Err(e) = result {
             // A failed relay push is the #1 cause of "call connected but no
             // audio" — surface it instead of dropping silently.
             let relay_failures = self.relay_send_failures.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1800,6 +1838,154 @@ mod tests {
 
         assert_eq!(&*events.parse_errors.lock(), &[(remote_addr, false)]);
         assert_eq!(&*events.sends.lock(), &[(42, 0, sent)]);
+    }
+
+    #[tokio::test]
+    async fn observer_distinguishes_immediate_and_deferred_relay_results() {
+        use crate::peer_connection::RtpRelaySendOutcome;
+        use crate::platform::net::{NetError, UdpSocket as PlatformUdpSocket};
+        use crate::transports::ice::IceSocketWrapper;
+        use tokio::net::UdpSocket;
+        use tokio::sync::{Notify, oneshot, watch};
+
+        struct DeferredSocket(mpsc::UnboundedSender<oneshot::Sender<Result<(), NetError>>>);
+
+        #[async_trait]
+        impl PlatformUdpSocket for DeferredSocket {
+            async fn recv_from(&self, _: &mut [u8]) -> Result<(usize, SocketAddr), NetError> {
+                core::future::pending().await
+            }
+
+            async fn send_to(&self, buf: &[u8], _: SocketAddr) -> Result<usize, NetError> {
+                let (complete, wait) = oneshot::channel();
+                self.0.send(complete).unwrap();
+                wait.await.unwrap()?;
+                Ok(buf.len())
+            }
+
+            fn local_addr(&self) -> Result<SocketAddr, NetError> {
+                Ok("127.0.0.1:9000".parse().unwrap())
+            }
+        }
+
+        #[derive(Default)]
+        struct Events {
+            relay: Mutex<Vec<(u32, u8, RtpRelaySendOutcome)>>,
+            awaited: Mutex<Vec<usize>>,
+            ready: Notify,
+        }
+
+        impl RtpObserver for Events {
+            fn on_relay_send_result(&self, ssrc: u32, pt: u8, outcome: RtpRelaySendOutcome) {
+                self.relay.lock().push((ssrc, pt, outcome));
+                if matches!(
+                    outcome,
+                    RtpRelaySendOutcome::DeferredWritten(_) | RtpRelaySendOutcome::DeferredWriteFailed
+                ) {
+                    self.ready.notify_one();
+                }
+            }
+
+            fn on_send_complete(&self, _: u32, _: u8, bytes: usize) {
+                self.awaited.lock().push(bytes);
+            }
+        }
+
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        socket.writable().await.unwrap();
+        let (socket_tx, socket_rx) = watch::channel(Some(IceSocketWrapper::Udp(socket)));
+        let target = Arc::new(RtpTransport::new(
+            IceConn::new(socket_rx, peer_addr, None),
+            false,
+        ));
+        let target_events = Arc::new(Events::default());
+        target.add_observer(target_events.clone());
+
+        let (_source_tx, source_rx) = watch::channel(None);
+        let source = RtpTransport::new(IceConn::new(source_rx, peer_addr, None), false);
+        let source_events = Arc::new(Events::default());
+        source.add_observer(source_events.clone());
+        source.bridge_rewrite_rules_with_timelines(
+            target.clone(),
+            Default::default(),
+            vec![RtpRewriteRule {
+                out_ssrc: 777,
+                match_payload_type: Some(0),
+                out_payload_type: Some(8),
+                sdes_mid_extension_id: None,
+                sdes_mid: None,
+                rtx: None,
+            }],
+            Vec::new(),
+        );
+
+        let packet = |seq| {
+            let header = crate::rtp::RtpHeader::new(0, seq, u32::from(seq) * 160, 42);
+            Bytes::from(RtpPacket::new(header, vec![1; 20]).marshal().unwrap())
+        };
+        source.feed_packet(packet(1), peer_addr).await;
+        assert_eq!(
+            &*target_events.relay.lock(),
+            &[(777, 8, RtpRelaySendOutcome::Written(32))]
+        );
+        let mut raw = [0; 64];
+        let (size, _) = tokio::time::timeout(
+            core::time::Duration::from_secs(1),
+            peer.recv_from(&mut raw),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let written = RtpPacket::parse(&raw[..size]).unwrap();
+        assert_eq!((written.header.ssrc, written.header.payload_type), (777, 8));
+
+        socket_tx.send(None).unwrap();
+        source.feed_packet(packet(2), peer_addr).await;
+        let (deferred, mut writes) = mpsc::unbounded_channel();
+        socket_tx
+            .send(Some(IceSocketWrapper::Platform(Arc::new(DeferredSocket(deferred)))))
+            .unwrap();
+        source.feed_packet(packet(3), peer_addr).await;
+        let timeout = core::time::Duration::from_secs(1);
+        let complete = tokio::time::timeout(timeout, writes.recv()).await.unwrap().unwrap();
+        assert_eq!(
+            &*target_events.relay.lock(),
+            &[
+                (777, 8, RtpRelaySendOutcome::Written(32)),
+                (777, 8, RtpRelaySendOutcome::Rejected),
+            ]
+        );
+        complete.send(Ok(())).unwrap();
+        tokio::time::timeout(timeout, target_events.ready.notified())
+            .await
+            .unwrap();
+
+        source.feed_packet(packet(4), peer_addr).await;
+        let fail = tokio::time::timeout(timeout, writes.recv()).await.unwrap().unwrap();
+        fail.send(Err(NetError::Other)).unwrap();
+        tokio::time::timeout(timeout, target_events.ready.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            &*target_events.relay.lock(),
+            &[
+                (777, 8, RtpRelaySendOutcome::Written(32)),
+                (777, 8, RtpRelaySendOutcome::Rejected),
+                (777, 8, RtpRelaySendOutcome::DeferredWritten(32)),
+                (777, 8, RtpRelaySendOutcome::DeferredWriteFailed),
+            ]
+        );
+        assert!(target_events.awaited.lock().is_empty());
+        assert!(source_events.relay.lock().is_empty());
+
+        source.feed_packet(packet(5), peer_addr).await;
+        let pending = tokio::time::timeout(timeout, writes.recv()).await.unwrap().unwrap();
+        let weak = Arc::downgrade(&target);
+        drop(target);
+        assert!(weak.upgrade().is_none(), "pending write retained the destination");
+        pending.send(Ok(())).unwrap();
     }
 
     #[tokio::test]

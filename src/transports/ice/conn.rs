@@ -146,6 +146,30 @@ fn can_reach(socket: Option<&IceSocketWrapper>, addr: SocketAddr) -> bool {
     }
 }
 
+pub(crate) enum TrySendOutcome {
+    Written(usize),
+    Deferred,
+    SimulatedDrop,
+}
+
+impl TrySendOutcome {
+    fn reported_bytes(self, datagram_len: usize) -> usize {
+        match self {
+            Self::Written(bytes) => bytes,
+            Self::Deferred | Self::SimulatedDrop => datagram_len,
+        }
+    }
+}
+
+pub(crate) type DeferredSendResult = Box<dyn FnOnce(&RtcResult<usize>) + Send>;
+
+struct DeferredSend {
+    socket: IceSocketWrapper,
+    bytes: Vec<u8>,
+    addr: SocketAddr,
+    on_result: Option<DeferredSendResult>,
+}
+
 pub struct IceConn {
     pub socket_rx: watch::Receiver<Option<IceSocketWrapper>>,
     rtcp_socket_rx: watch::Receiver<Option<IceSocketWrapper>>,
@@ -211,7 +235,7 @@ pub struct IceConn {
     /// spawned task drains them through the async `send_to`. Without this the
     /// fast-path dropped every packet on Relay paths ("call connected but no
     /// audio").
-    deferred_send_tx: OnceLock<mpsc::UnboundedSender<(IceSocketWrapper, Vec<u8>, SocketAddr)>>,
+    deferred_send_tx: OnceLock<mpsc::UnboundedSender<DeferredSend>>,
 }
 
 impl IceConn {
@@ -732,11 +756,22 @@ impl IceConn {
     /// and simply returns `Err` when the kernel socket buffer is full. Used by
     /// the RTP bridge fast-path so the receive loop never suspends on send.
     pub fn try_send(&self, buf: &[u8]) -> RtcResult<usize> {
+        self.try_send_with_outcome(buf, || None)
+            .map(|outcome| outcome.reported_bytes(buf.len()))
+    }
+
+    pub(crate) fn try_send_with_outcome(
+        &self,
+        buf: &[u8],
+        observe_deferred: impl FnOnce() -> Option<DeferredSendResult>,
+    ) -> RtcResult<TrySendOutcome> {
         if should_drop_packet() {
-            return Ok(buf.len());
+            return Ok(TrySendOutcome::SimulatedDrop);
         }
         let socket = self.socket_rx.borrow().clone();
-        let Some(socket) = socket else {
+        let socket = if let Some(socket) = socket {
+            socket
+        } else {
             // Fallback: try the latest value
             #[allow(unused_mut)]
             let mut socket_rx = self.socket_rx.clone();
@@ -745,14 +780,10 @@ impl IceConn {
                 tracing::trace!("IceConn: try_send failed - no selected socket");
                 return Err(RtcError::Internal(format!("No selected socket")));
             };
-            return self.do_try_send(socket, buf);
+            socket
         };
-        self.do_try_send(socket, buf)
-    }
-
-    fn do_try_send(&self, socket: IceSocketWrapper, buf: &[u8]) -> RtcResult<usize> {
         let remote = *self.remote_addr.read();
-        self.do_try_send_to(socket, buf, remote)
+        self.do_try_send_to(socket, buf, remote, observe_deferred)
     }
 
     fn do_try_send_to(
@@ -760,7 +791,8 @@ impl IceConn {
         socket: IceSocketWrapper,
         buf: &[u8],
         remote: SocketAddr,
-    ) -> RtcResult<usize> {
+        observe_deferred: impl FnOnce() -> Option<DeferredSendResult>,
+    ) -> RtcResult<TrySendOutcome> {
         if remote.port() == 0 {
             return Err(RtcError::Internal(format!("Remote address not set")));
         }
@@ -768,13 +800,13 @@ impl IceConn {
             IceSocketWrapper::Udp(_) | IceSocketWrapper::SharedUdp(_) => {
                 let n = socket.try_send_to(buf, remote)?;
                 // Keep legacy transport totals intact.
-                Ok(n)
+                Ok(TrySendOutcome::Written(n))
             }
             // TURN relay / TCP / TLS only expose async sends: queue the packet
             // for a background task instead of failing (and dropping) forever.
             _ => {
-                self.defer_async_send(socket, buf, remote);
-                Ok(buf.len())
+                self.defer_async_send(socket, buf, remote, observe_deferred())?;
+                Ok(TrySendOutcome::Deferred)
             }
         }
     }
@@ -783,25 +815,38 @@ impl IceConn {
     /// spawned on first use and exits when `self` (and therefore the channel
     /// sender) is dropped. Unbounded on purpose: this is the audio path, and
     /// dropping on a full queue is exactly the failure mode being fixed.
-    fn defer_async_send(&self, socket: IceSocketWrapper, buf: &[u8], addr: SocketAddr) {
+    fn defer_async_send(
+        &self,
+        socket: IceSocketWrapper,
+        buf: &[u8],
+        addr: SocketAddr,
+        on_result: Option<DeferredSendResult>,
+    ) -> RtcResult<()> {
         let tx = self.deferred_send_tx.get_or_init(|| {
-            let (tx, mut rx) = mpsc::unbounded_channel::<(IceSocketWrapper, Vec<u8>, SocketAddr)>();
+            let (tx, mut rx) = mpsc::unbounded_channel::<DeferredSend>();
             task::spawn(async move {
-                while let Some((socket, buf, addr)) = rx.recv().await {
-                    let result = socket.send_to(&buf, addr).await;
-                    if let Err(e) = result {
+                while let Some(send) = rx.recv().await {
+                    let result = send.socket.send_to(&send.bytes, send.addr).await;
+                    if let Err(e) = &result {
                         debug!(
                             error = %e,
                             "IceConn: deferred async send failed (relay fast-path fallback)"
                         );
                     }
+                    if let Some(on_result) = send.on_result {
+                        on_result(&result);
+                    }
                 }
             });
             tx
         });
-        if tx.send((socket, buf.to_vec(), addr)).is_err() {
-            trace!("IceConn: deferred send queue closed, dropping packet");
-        }
+        tx.send(DeferredSend {
+            socket,
+            bytes: buf.to_vec(),
+            addr,
+            on_result,
+        })
+        .map_err(|_| RtcError::Internal("Deferred send queue closed".into()))
     }
 
     pub async fn send(&self, buf: &[u8]) -> RtcResult<usize> {
@@ -934,7 +979,9 @@ impl IceConn {
     /// socket and address.
     pub fn try_send_rtcp(&self, buf: &[u8]) -> RtcResult<usize> {
         match self.rtcp_route() {
-            (Some(socket), remote) => self.do_try_send_to(socket, buf, remote),
+            (Some(socket), remote) => self
+                .do_try_send_to(socket, buf, remote, || None)
+                .map(|outcome| outcome.reported_bytes(buf.len())),
             (None, _) => Err(RtcError::Internal("No selected socket".into())),
         }
     }
