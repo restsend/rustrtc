@@ -324,7 +324,20 @@ fn check_go_installed() -> bool {
 }
 
 fn build_go_benchmark() -> Option<String> {
-    let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
+    // CARGO_MANIFEST_DIR is only set under `cargo run`; launched as a bare
+    // binary, anchor on the executable instead of the process CWD:
+    // <root>/target/<profile>/examples/benchmark -> <root>. Without this the
+    // relative `-o` output path resolves against go build's current_dir while
+    // the exec below resolves against the process CWD, and the two diverge.
+    let manifest_dir = env::var("CARGO_MANIFEST_DIR")
+        .ok()
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.ancestors().nth(3)?.parent().map(|p| p.to_path_buf()))
+                .map(|p| p.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| ".".to_string());
     let go_bench_dir = std::path::Path::new(&manifest_dir).join("examples/go_bench");
     let output_exe = std::path::Path::new(&manifest_dir).join("benchmark_go");
 

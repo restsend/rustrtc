@@ -100,7 +100,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if (line.starts_with("m=audio") || line.starts_with("m=video"))
             && let Some(port_str) = line.split_whitespace().nth(1)
             && let Ok(p) = port_str.parse::<u16>()
+            && p != 0
         {
+            // BUNDLE answers (RFC 8843) put port 0 on every m-line after the
+            // first; keep the last non-zero port seen so the bundled address
+            // wins regardless of section order.
             remote_port = p;
         }
     }
