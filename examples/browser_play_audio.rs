@@ -190,6 +190,20 @@ mod host {
         pc.set_local_description(answer.clone())?;
         info!("[play] answer ready (sendonly PCMU/8000)");
 
+        // The signaling handler returns immediately, so somebody must hold
+        // the PeerConnection for the session's lifetime — dropping it stops
+        // the ICE transport right after the answer (pion keeps the peer in a
+        // list; we hold it until ICE reaches Closed).
+        let keep = pc.clone();
+        tokio::spawn(async move {
+            let mut ice_rx = keep.subscribe_ice_connection_state();
+            while ice_rx.changed().await.is_ok() {
+                if *ice_rx.borrow() == rustrtc::IceConnectionState::Closed {
+                    break;
+                }
+            }
+        });
+
         Ok(AnswerResponse {
             sdp: answer.to_sdp_string(),
             type_: "answer".into(),

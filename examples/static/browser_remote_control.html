@@ -90,14 +90,20 @@ function stopMeter() {
 }
 
 async function gatherIce(pc) {
+  // Host candidates are ready almost immediately; don't hang forever if a
+  // later allocation phase stalls — post with what we have (RFC 8829 allows
+  // end-of-candidates to be implied; Chrome keeps trickling by itself).
   if (pc.iceGatheringState === 'complete') return;
   await new Promise(resolve => {
-    const check = () => {
-      if (pc.iceGatheringState === 'complete') {
-        pc.removeEventListener('icegatheringstatechange', check);
-        resolve();
-      }
+    const done = () => {
+      pc.removeEventListener('icegatheringstatechange', check);
+      clearTimeout(timer);
+      resolve();
     };
+    const check = () => {
+      if (pc.iceGatheringState === 'complete') done();
+    };
+    const timer = setTimeout(done, 1500);
     pc.addEventListener('icegatheringstatechange', check);
   });
 }
@@ -161,6 +167,11 @@ document.getElementById('power-off').onclick = () => send({cmd:'power', on:false
 document.getElementById('freq-440').onclick = () => send({cmd:'freq', hz:440});
 document.getElementById('freq-880').onclick = () => send({cmd:'freq', hz:880});
 document.getElementById('status-cmd').onclick = () => send({cmd:'status'});
+
+// pion-style convenience: ?auto connects immediately (headless verification)
+if (new URLSearchParams(location.search).has('auto')) {
+  try { connectBtn.click(); } catch (e) { document.title = 'auto-err: ' + e.message; }
+}
 </script>
 </body>
 </html>

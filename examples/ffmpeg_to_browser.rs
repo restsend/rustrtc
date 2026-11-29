@@ -183,6 +183,16 @@ mod host {
             info!(
                 "[rtp2web] bridge armed: udp:{RTP_INGRESS_PORT} -> browser (out ssrc {out_ssrc})"
             );
+            // Hold the PeerConnection until the browser session ends: the
+            // signaling handler returned long ago, and this arming task was
+            // its last owner — dropping it would stop the ICE transport
+            // immediately after connect.
+            let mut ice_rx = pc.subscribe_ice_connection_state();
+            while ice_rx.changed().await.is_ok() {
+                if matches!(*ice_rx.borrow(), rustrtc::IceConnectionState::Closed) {
+                    break;
+                }
+            }
         });
 
         Ok(AnswerResponse {

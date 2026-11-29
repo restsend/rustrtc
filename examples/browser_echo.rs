@@ -168,7 +168,11 @@ mod host {
 
         // Log the ICE state so the demo shows connection progress.
         let mut ice_rx = pc.subscribe_ice_connection_state();
+        // Hold the PeerConnection for the session's lifetime: dropping it
+        // stops the ICE transport right after the answer.
+        let keep_pc = pc.clone();
         tokio::spawn(async move {
+            let _keep = keep_pc;
             while ice_rx.changed().await.is_ok() {
                 let state = *ice_rx.borrow();
                 if state == IceConnectionState::Connected || state == IceConnectionState::Completed
