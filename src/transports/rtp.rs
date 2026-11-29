@@ -184,6 +184,7 @@ struct RewriteBridge {
     target: Weak<RtpTransport>,
     options: RtpRewriteBridgeOptions,
     rules: Vec<RtpRewriteRule>,
+    forwarding_enabled: Option<Arc<AtomicBool>>,
     /// Outgoing timeline per destination SSRC: the ones handed in by the
     /// caller (shared with that SSRC's sender), plus ones created on first
     /// use for any other rewritten SSRC. Every rewritten packet is mapped
@@ -202,6 +203,7 @@ impl RewriteBridge {
             target: Arc::downgrade(&target),
             options,
             rules,
+            forwarding_enabled: None,
             timelines: timelines.into_iter().map(|t| (t.ssrc(), t)).collect(),
         }
     }
@@ -893,6 +895,23 @@ impl RtpTransport {
         );
     }
 
+    /// Install an audio rewrite route that can be suspended while the
+    /// destination plays locally generated audio. While disabled, incoming
+    /// audio is delivered to local listeners without rewriting, and other
+    /// media routes continue forwarding.
+    pub fn bridge_audio_rewrite_rules_with_gate(
+        &self,
+        dst: Arc<RtpTransport>,
+        options: RtpRewriteBridgeOptions,
+        rules: Vec<RtpRewriteRule>,
+        timelines: Vec<Arc<OutboundTimeline>>,
+        forwarding_enabled: Arc<AtomicBool>,
+    ) {
+        let mut bridge = RewriteBridge::new(dst, options, rules, timelines);
+        bridge.forwarding_enabled = Some(forwarding_enabled);
+        self.install_rewrite_bridge(Some(MediaKind::Audio), bridge);
+    }
+
     pub fn clear_bridge_rewrite(&self) {
         self.rewrite_bridges.lock().clear();
         self.has_bridge.store(false, Ordering::Release);
@@ -1326,6 +1345,13 @@ impl RtpTransport {
                 }
                 return None;
             };
+            if bridge
+                .forwarding_enabled
+                .as_ref()
+                .is_some_and(|gate| !gate.load(Ordering::Acquire))
+            {
+                return Some(packet);
+            }
             if !bridge.options.strip_extensions
                 && self.has_twcc_feedback.load(Ordering::Acquire)
                 && let Some(feedback) = self.twcc_feedback.read().as_ref()
@@ -1769,6 +1795,7 @@ mod tests {
                     rtx: None,
                 })
                 .collect(),
+                forwarding_enabled: None,
                 timelines: BTreeMap::new(),
             };
             for (pt, mid) in [(9, "0"), (102, "1")] {
@@ -1814,6 +1841,7 @@ mod tests {
                     sequence: sequence.clone(),
                 }),
             }],
+            forwarding_enabled: None,
             timelines: [(100, timeline.clone())].into(),
         };
         let mut first = RtpPacket::new(RtpHeader::new(96, u16::MAX - 1, 30_000, 9), vec![1]);
@@ -3963,10 +3991,10 @@ mod tests {
         let audio = Arc::new(RtpReceiver::new(crate::sdp::MediaKind::Audio, 0, Vec::new()));
         let video = Arc::new(RtpReceiver::new(crate::sdp::MediaKind::Video, 0, Vec::new()));
         source.set_sdes_mid_extension_id(Some(1));
-        let (audio_tx, _audio_rx) = mpsc::channel(8);
+        let (audio_tx, mut audio_rx) = mpsc::channel(8);
         let (video_tx, _video_rx) = mpsc::channel(8);
         for (mid, receiver, tx, pts) in [
-            ("as", &audio, audio_tx, vec![96]),
+            ("as", &audio, audio_tx, vec![96, 101]),
             ("vs", &video, video_tx, vec![96, 98]),
         ] {
             source.register_mid_listener(mid.into(), tx.clone());
@@ -3974,8 +4002,9 @@ mod tests {
             source.register_reception_stats(tx, Arc::downgrade(receiver));
         }
 
-        source.bridge_media_rewrite_rules(
-            MediaKind::Audio,
+        let audio_enabled = Arc::new(AtomicBool::new(true));
+        let audio_timeline = OutboundTimeline::new(1111, 48_000, 0, 0);
+        source.bridge_audio_rewrite_rules_with_gate(
             audio_target.clone(),
             RtpRewriteBridgeOptions { strip_extensions: true },
             vec![RtpRewriteRule {
@@ -3986,7 +4015,8 @@ mod tests {
                 sdes_mid: Some("0".into()),
                 rtx: None,
             }],
-            vec![OutboundTimeline::new(1111, 48_000, 0, 0)],
+            vec![audio_timeline.clone()],
+            audio_enabled.clone(),
         );
         source.bridge_media_rewrite_rules(
             MediaKind::Video,
@@ -4038,6 +4068,49 @@ mod tests {
             assert_eq!(packets[1].header.sequence_number.wrapping_sub(packets[0].header.sequence_number), 1);
             assert_eq!(packets[1].header.timestamp.wrapping_sub(packets[0].header.timestamp), timestamp_step);
         }
+
+        audio_enabled.store(false, Ordering::Release);
+        for (pt, ssrc, seq, ts, mid, data) in [
+            (96, 10, 3, 49_920, "as", vec![5]),
+            (101, 10, 4, 49_920, "as", vec![3, 128, 0, 160]),
+            (96, 20, 3, 96_000, "vs", vec![6]),
+        ] {
+            let mut packet = RtpPacket::new(crate::rtp::RtpHeader::new(pt, seq, ts, ssrc), data);
+            packet.header.set_extension(1, mid.as_bytes()).unwrap();
+            source.feed_packet(Bytes::from(packet.marshal().unwrap()), addr).await;
+        }
+
+        for (pt, seq, payload) in [(96, 3, vec![5]), (101, 4, vec![3, 128, 0, 160])] {
+            let (packet, from) = audio_rx.try_recv().expect("closed audio route delivers locally");
+            assert_eq!(from, addr);
+            assert_eq!(packet.header.ssrc, 10);
+            assert_eq!(packet.header.sequence_number, seq);
+            assert_eq!(packet.header.timestamp, 49_920);
+            assert_eq!(packet.header.payload_type, pt);
+            assert_eq!(packet.header.get_extension(1).unwrap().as_ref(), b"as");
+            assert_eq!(packet.payload.as_ref(), &payload);
+        }
+        assert!(audio_rx.try_recv().is_err());
+        assert_eq!(audio_packets.0.lock().len(), 2);
+        assert_eq!(audio_timeline.next_sequence_number(), 3);
+        {
+            let packets = video_packets.0.lock();
+            assert_eq!(packets.len(), 3);
+            assert_eq!(packets[2].header.sequence_number, 3);
+            assert_eq!(packets[2].payload.as_ref(), &[6]);
+        }
+
+        let mut local = RtpPacket::new(crate::rtp::RtpHeader::new(111, 0, 0, 0), vec![7]);
+        audio_timeline.write_frame(&mut local);
+        assert_eq!(local.header.sequence_number, 3);
+        audio_enabled.store(true, Ordering::Release);
+        let packet = RtpPacket::new(crate::rtp::RtpHeader::new(96, 5, 50_880, 10), vec![8]);
+        source.feed_packet(Bytes::from(packet.marshal().unwrap()), addr).await;
+        let packets = audio_packets.0.lock();
+        assert_eq!(packets.len(), 3);
+        assert_eq!(packets[2].header.sequence_number, 4);
+        assert_eq!(packets[2].payload.as_ref(), &[8]);
+        assert!(audio_rx.try_recv().is_err());
     }
 
     fn relay(transport: &RtpTransport, pt: u8, seq: u16, ts: u32, ssrc: u32) -> RtpPacket {
