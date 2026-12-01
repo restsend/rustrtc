@@ -3469,12 +3469,25 @@ impl PeerConnection {
         let crypto = |d: &Option<SessionDescription>| {
             d.as_ref()
                 .and_then(|d| d.media_sections.get(index))
-                .and_then(|m| m.get_crypto_attributes().into_iter().next())
+                .map(|m| m.get_crypto_attributes())
+                .unwrap_or_default()
         };
-        (
-            crypto(&self.inner.local_description.lock()),
-            crypto(&self.inner.remote_description.lock()),
-        )
+        let local = crypto(&self.inner.local_description.lock());
+        let remote = crypto(&self.inner.remote_description.lock());
+        // An offer may list several a=crypto lines; the answer carries only the
+        // one it accepted, under the offer's tag (RFC 4568 §5.1). Pair the two
+        // descriptions by tag: the first line of each side is not the
+        // negotiated one when the offerer lists an unsupported suite first.
+        let paired = local.iter().find_map(|l| {
+            remote
+                .iter()
+                .find(|r| r.tag == l.tag)
+                .map(|r| (l.clone(), r.clone()))
+        });
+        match paired {
+            Some((l, r)) => (Some(l), Some(r)),
+            None => (local.into_iter().next(), remote.into_iter().next()),
+        }
     }
 
     /// Key `rtp_transport` with SDES (RFC 4568), with the `a=crypto` of the
@@ -11867,6 +11880,48 @@ a=ssrc:67890 cname:foo\r\n";
             }
             pc.close();
         }
+    }
+
+    /// A SIP phone (Yealink T31W, SRTP compulsory) offers AES-256 suites first,
+    /// which are not supported, and AES-128 under a later tag. The answer keeps
+    /// that later tag; SDES setup must key with the offer line of the same tag,
+    /// not the offer's first line.
+    #[tokio::test]
+    async fn sdes_setup_pairs_answer_and_offer_crypto_by_tag() {
+        let pc = PeerConnection::new(RtcConfiguration {
+            keying: Keying::Sdes,
+            ..RtcConfiguration::sip()
+        });
+        let aes256 = BASE64_STANDARD.encode([0x44; 46]);
+        let aes128 = BASE64_STANDARD.encode([0x11; 30]);
+        let sdp = format!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
+             m=audio 4000 RTP/SAVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n\
+             a=crypto:1 AES_256_CM_HMAC_SHA1_80 inline:{aes256}\r\n\
+             a=crypto:2 AES_256_CM_HMAC_SHA1_32 inline:{aes256}\r\n\
+             a=crypto:3 AES_CM_128_HMAC_SHA1_80 inline:{aes128}\r\n"
+        );
+        let offer = SessionDescription::parse(SdpType::Offer, &sdp).unwrap();
+        pc.set_remote_description(offer).await.unwrap();
+        let answer = pc.create_answer().await.unwrap();
+        let crypto = answer.media_sections[0].get_crypto_attributes();
+        assert_eq!(crypto.len(), 1);
+        assert_eq!(crypto[0].tag, 3);
+        assert_eq!(crypto[0].crypto_suite, "AES_CM_128_HMAC_SHA1_80");
+
+        *pc.inner.local_description.lock() = Some(answer);
+        let (local, remote) = pc.sdes_crypto(0);
+        assert_eq!(local.map(|c| c.tag), Some(3));
+        assert_eq!(remote.map(|c| c.tag), Some(3));
+
+        let (_tx, socket_rx) = watch::channel(None);
+        let transport = Arc::new(RtpTransport::new(
+            IceConn::new(socket_rx, "127.0.0.1:4000".parse().unwrap(), None),
+            true,
+        ));
+        pc.setup_sdes(&transport, 0)
+            .expect("keys with the offer's tag-3 line, not its first line");
+        pc.close();
     }
 
     #[tokio::test]
