@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.6.13 — 2026-12-02
+
+### Fixed
+
+- **SDES crypto lines are paired by tag, not by position** (#104): an offer
+  may list several `a=crypto` lines, while the answer carries only the one it
+  accepted, under the offer's tag (RFC 4568 §5.1). When a phone (e.g. a
+  Yealink T31W with SRTP set to compulsory) lists an unsupported AES-256
+  suite first, `setup_sdes` compared the offer's first line against the
+  answer's selected tag and failed with "Crypto suite mismatch", so the SRTP
+  transport never started and the call had no audio in either direction.
+  `sdes_crypto` now pairs the local and remote lines by tag, falling back to
+  the first line of each side when no tags match; re-key detection compares
+  the negotiated pair as well.
+
 ## 0.6.12 — 2026-11-30
 
 Same content as 0.6.11 minus the retracted audio-specific stats accessor:
