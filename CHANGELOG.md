@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.14 — 2026-12-04
+
+### Fixed
+
+- **SDES-SRTP packet replay honors the configured runtime** (0.6.13
+  follow-up): the one-shot task that replays SRTP packets buffered before
+  keying is now spawned onto the PeerConnection's configured
+  `runtime_handle` (inheriting the PC span for logs) instead of the
+  caller's signaling runtime. Without a configured handle the previous
+  ambient-runtime behavior is unchanged. A regression test pins this for
+  initial negotiation and both rekey directions.
+
 ## 0.6.13 — 2026-12-02
 
 ### Fixed
