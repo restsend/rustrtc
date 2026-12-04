@@ -3553,7 +3553,7 @@ impl PeerConnection {
 
         rtp_transport.start_srtp(session);
         self.inner.sdes_keys.lock().insert(index, keys);
-        Self::spawn_srtp_replay(rtp_transport);
+        self.spawn_srtp_replay(rtp_transport);
         Ok(())
     }
 
@@ -3627,11 +3627,15 @@ impl PeerConnection {
     /// The peer's early media can start during our handshake, so those packets
     /// are buffered (not dropped); draining must not wait for a further
     /// inbound packet that may never come.
-    fn spawn_srtp_replay(rtp_transport: &Arc<RtpTransport>) {
+    fn spawn_srtp_replay(&self, rtp_transport: &Arc<RtpTransport>) {
         let transport = rtp_transport.clone();
-        crate::platform::task::spawn(async move {
-            transport.flush_pending_srtp().await;
-        });
+        crate::spawn_rtc(
+            self.inner.config.runtime_handle.as_ref(),
+            self.inner.pc_span.clone(),
+            async move {
+                transport.flush_pending_srtp().await;
+            },
+        );
     }
 
     fn setup_srtp(
@@ -3678,7 +3682,7 @@ impl PeerConnection {
             match crate::srtp::SrtpSession::new(profile, tx_keying, rx_keying) {
                 Ok(session) => {
                     rtp_transport.start_srtp(session);
-                    Self::spawn_srtp_replay(rtp_transport);
+                    self.spawn_srtp_replay(rtp_transport);
                     self.inner.pc_span.in_scope(|| {
                         debug!(
                             "setup_srtp: SRTP session ready (is_client={}, profile={:?})",
