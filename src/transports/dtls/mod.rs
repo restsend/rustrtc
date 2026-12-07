@@ -18,7 +18,7 @@ use core::fmt;
 use core::sync::atomic::{AtomicU16, Ordering};
 use hmac::{Hmac, Mac};
 #[cfg(feature = "std")]
-use rcgen::generate_simple_self_signed;
+use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
 use sha2::{Digest, Sha256};
 
 use self::handshake::{
@@ -86,14 +86,19 @@ pub fn generate_certificate() -> Result<Certificate> {
 /// std-only (rcgen); see [`generate_certificate`] for the cached variant.
 #[cfg(feature = "std")]
 pub fn generate_unique_certificate() -> Result<Certificate> {
-    let cert = generate_simple_self_signed(vec!["localhost".to_string()])
+    let signing_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+        .map_err(|e| dtls_err!("failed to generate DTLS keypair: {}", e))?;
+    let params = CertificateParams::new(vec!["localhost".to_string()])
+        .map_err(|e| dtls_err!("failed to create DTLS certificate params: {}", e))?;
+    let cert = params
+        .self_signed(&signing_key)
         .map_err(|e| dtls_err!("failed to generate DTLS certificate: {}", e))?;
-    let key_der = cert.signing_key.serialize_der();
+    let key_der = signing_key.serialize_der();
     // Validate through the active crypto backend.
     crypto::crypto().signing_key_from_pkcs8_der(&key_der)?;
 
     Ok(Certificate {
-        certificate: vec![cert.cert.der().to_vec()],
+        certificate: vec![cert.der().to_vec()],
         private_key_pkcs8: key_der,
     })
 }
