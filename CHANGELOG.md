@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.15 — 2026-12-07
+
+### Fixed
+
+- **DTLS self-signed certificates are generated as ECDSA P-256 explicitly**
+  (for rcgen >= 0.14.11): `generate_unique_certificate()` no longer relies on
+  `generate_simple_self_signed`, whose default key algorithm changed with the
+  rcgen 0.14.11 API split. The keypair is now generated directly with
+  `KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)`, keeping the DTLS
+  fingerprint/certificate behavior stable across rcgen upgrades.
+
 ## 0.6.14 — 2026-12-04
 
 ### Fixed
