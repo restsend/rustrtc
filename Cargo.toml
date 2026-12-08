@@ -1,6 +1,6 @@
 [package]
 name = "rustrtc"
-version = "0.6.15"
+version = "0.6.16"
 edition = "2024"
 authors = ["jinti<shenjindi@fourz.cn>"]
 repository = "https://github.com/restsend/rustrtc"
@@ -267,3 +267,29 @@ required-features = ["std"]
 [[example]]
 name = "sctp_benchmark"
 required-features = ["std"]
+
+# Host-only probe: gated out of the no_std build (WP2/G1).
+[[example]]
+name = "dual_stack_probe"
+required-features = ["std"]
+
+# DTLS cert-cache benchmark: needs the self-implemented DTLS transport and
+# its ECDSA-P256 backend (same stack as no_std_dtls_e2e).
+[[example]]
+name = "cert_cache_bench"
+required-features = ["std", "dtls", "crypto-p256"]
+
+# Host-only integration suites: tokio + PeerConnection only exist under std.
+[[test]]
+name = "sip_av_distinct_ports"
+required-features = ["std"]
+
+[[test]]
+name = "sdes_rekey_runtime"
+required-features = ["std"]
+
+# Designed for the no_std build; needs the pure-Rust crypto backend
+# (see scripts/check-no_std.sh [4/6]).
+[[test]]
+name = "no_std_dtls_e2e"
+required-features = ["crypto-p256"]
