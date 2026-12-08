@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.6.16 — 2026-12-08
+
+### Added
+
+- **TURN over TLS (`turns:` URIs)** behind the new opt-in `turn-tls` cargo
+  feature (implies `std`): a rustls/ring TLS client handshake feeding the
+  same TCP framing path, certificates verified against webpki roots, and
+  `RtcConfiguration::ice_turn_tls_skip_verify` (default `false`) for
+  self-signed development servers. `stuns:` and `turns:?transport=udp`
+  are rejected as unimplemented; without the feature `turns:` fails
+  closed at parse time instead of silently downgrading to plaintext
+  (TURN long-term credentials in the clear).
+
+### Fixed
+
+- **TURN-over-TCP never worked against a conforming server.** The homemade
+  2-byte length prefix corrupted every message (coturn classified the
+  stream by the first two bits, silently ignored the malformed Allocate
+  request, and the client parked in `recv()` forever — no error, no
+  candidates, rescued only by an outer gather timeout). The framing now
+  follows RFC 5389 §7.2.2 / RFC 8656 §12.2 (4-byte discriminator: STUN vs
+  padded ChannelData), `request()` runs inside `DEFAULT_STUN_TIMEOUT`,
+  `send_channel_data()` no longer double-prefixes on TCP, and
+  TURN-over-TCP relay candidates are advertised as `udp` (they were
+  `tcp` — the client-server hop — while REQUESTED-TRANSPORT is 17).
+- **A relayed peer datagram larger than the caller's buffer tore down the
+  whole TURN connection**: oversized frames (up to 64 KB as a Data
+  indication) are now drained and skipped, keeping the stream in sync.
+- **`cargo check --all-targets --no-default-features` is green again**:
+  five targets that predate this release (cert_cache_bench,
+  dual_stack_probe, sip_av_distinct_ports, sdes_rekey_runtime,
+  no_std_dtls_e2e) gained explicit `required-features` gates, matching
+  the pattern the host-only examples already used.
+
 ## 0.6.15 — 2026-12-07
 
 ### Fixed
