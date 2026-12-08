@@ -237,6 +237,7 @@ fn append_attribute(buffer: &mut Vec<u8>, attr: &StunAttribute, tx_id: &[u8; 12]
             return;
         }
         StunAttribute::ChannelNumber(value) => {
+            // CHANNEL-NUMBER (RFC 8656 §18.1, Table 5) = 0x000C.
             buffer.extend_from_slice(&0x000Cu16.to_be_bytes());
             buffer.extend_from_slice(&4u16.to_be_bytes());
             buffer.extend_from_slice(&value.to_be_bytes());
@@ -369,6 +370,7 @@ fn decode_stun_message(bytes: &[u8]) -> RtcResult<StunDecoded> {
                 }
             }
             0x0016 => {
+                // XOR-RELAYED-ADDRESS (RFC 8656 §18.5, Table 5).
                 if let Some(addr) = parse_xor_address(value, &transaction_id)? {
                     xor_relayed_address = Some(addr);
                 }

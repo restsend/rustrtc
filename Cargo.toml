@@ -48,6 +48,19 @@ rcgen = { version = "0.14.8", optional = true, default-features = false, feature
     "pem",
     "ring",
 ] }
+# `turns:` (TURN over TLS). Opt-in: rustls + ring are heavy for the embedded
+# builds, and TURN-over-TCP alone does not need them.
+tokio-rustls = { version = "0.26", default-features = false, features = [
+    "ring",
+    "tls12",
+    "logging",
+], optional = true }
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "tls12",
+    "logging",
+], optional = true }
+webpki-roots = { version = "0.26", optional = true }
 
 [dev-dependencies]
 axum = { version = "0.8", features = ["multipart"] }
@@ -107,6 +120,9 @@ std = [
     "bytes/serde",
 ]
 simulator = []
+# `turns:` (TURN over TLS) support. Implies `std`; the embedded no-TLS build
+# is unaffected (parses turn / turn?transport=tcp only).
+turn-tls = ["std", "dep:tokio-rustls", "dep:rustls", "dep:webpki-roots"]
 # AES-GCM through ring (OpenSSL-class asm). Part of the default feature set;
 # no_std (and `--no-default-features --features std`) keeps the RustCrypto
 # backend.

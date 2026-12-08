@@ -8,11 +8,9 @@ use alloc::sync::Arc;
 use core::net::SocketAddr;
 use md5::{Digest as Md5Digest, Md5};
 #[cfg(feature = "std")] // TURN-TCP mode is excluded from the embedded target
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(feature = "std")]
 use tokio::net::TcpStream;
-#[cfg(feature = "std")]
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
 use super::stun::{StunAttribute, StunClass, StunDecoded, StunMessage, StunMethod, random_bytes};
 use super::{IceServerUri, IceTransportProtocol, MAX_STUN_MESSAGE};
@@ -97,8 +95,15 @@ impl TurnClient {
     // no_std: every transport arm below ends in `unimplemented!` until the
     // embedded socket injection lands (WP3), so the tail of this function is
     // unreachable and its locals unread there.
-    #[cfg_attr(not(feature = "std"), allow(unused_variables, unreachable_code))]
-    pub(crate) async fn connect(uri: &IceServerUri, disable_ipv6: bool) -> RtcResult<Self> {
+    #[cfg_attr(
+        not(any(feature = "std", feature = "turn-tls")),
+        allow(unused_variables, unreachable_code)
+    )]
+    pub(crate) async fn connect(
+        uri: &IceServerUri,
+        disable_ipv6: bool,
+        tls_skip_verify: bool,
+    ) -> RtcResult<Self> {
         let addr = timeout(DEFAULT_STUN_TIMEOUT, uri.resolve(disable_ipv6))
             .await
             .map_err(|_| RtcError::Timeout("TURN server DNS resolution".into()))??;
@@ -124,10 +129,37 @@ impl TurnClient {
                 let stream = timeout(DEFAULT_STUN_TIMEOUT, TcpStream::connect(addr))
                     .await
                     .map_err(|_| RtcError::Timeout(format!("TURN TCP connect to {addr}")))??;
-                let (read, write) = stream.into_split();
-                TurnTransport::Tcp {
-                    read: Arc::new(Mutex::new(read)),
-                    write: Arc::new(Mutex::new(write)),
+                if uri.tls {
+                    // `turns:` — TLS client over the established TCP stream.
+                    // After the handshake the stream splits the same way and
+                    // every framing/transaction path below is shared.
+                    #[cfg(feature = "turn-tls")]
+                    {
+                        let tls_stream = timeout(
+                            DEFAULT_STUN_TIMEOUT,
+                            tls_client_handshake(stream, &uri.host, tls_skip_verify),
+                        )
+                        .await
+                        .map_err(|_| {
+                            RtcError::Timeout(format!("TURN TLS handshake to {addr}"))
+                        })??;
+                        let (read, write) = tokio::io::split(tls_stream);
+                        TurnTransport::Tcp {
+                            read: Arc::new(Mutex::new(Box::new(read))),
+                            write: Arc::new(Mutex::new(Box::new(write))),
+                        }
+                    }
+                    #[cfg(not(feature = "turn-tls"))]
+                    {
+                        let _ = tls_skip_verify;
+                        unreachable!("turns: URIs are rejected at parse without turn-tls")
+                    }
+                } else {
+                    let (read, write) = stream.into_split();
+                    TurnTransport::Tcp {
+                        read: Arc::new(Mutex::new(Box::new(read))),
+                        write: Arc::new(Mutex::new(Box::new(write))),
+                    }
                 }
             }
             #[cfg(not(feature = "std"))]
@@ -200,7 +232,11 @@ impl TurnClient {
                             .unwrap_or(DEFAULT_TURN_LIFETIME);
                         return Ok(TurnAllocation {
                             relayed_address: relayed,
-                            transport: self.transport.protocol(),
+                            // The allocation always requests UDP relay
+                            // transport (REQUESTED-TRANSPORT = 17), so the
+                            // relayed candidate speaks UDP even when this
+                            // client-server connection runs over TCP.
+                            transport: IceTransportProtocol::Udp,
                             lifetime_secs: granted_lifetime,
                         });
                     }
@@ -370,10 +406,12 @@ impl TurnClient {
             }
             #[cfg(feature = "std")]
             TurnTransport::Tcp { write, .. } => {
-                let mut frame = Vec::with_capacity(2 + data.len());
-                frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
-                frame.extend_from_slice(data);
-                write.lock().await.write_all(&frame).await?;
+                // RFC 5766 §2.1 / RFC 8656 §3.1: STUN messages are sent over
+                // the stream unframed (the 20-byte header self-delimits).
+                // The old 2-byte length prefix here is the ChannelData shape
+                // misapplied to control messages and is not understood by any
+                // conforming server.
+                write.lock().await.write_all(data).await?;
             }
         }
         Ok(())
@@ -408,29 +446,86 @@ impl TurnClient {
             }
             #[cfg(feature = "std")]
             TurnTransport::Tcp { read, .. } => {
-                let mut header = [0u8; 2];
+                // RFC 5389 §7.2.2 / RFC 8656 §12.2: a TURN TCP stream carries
+                // both STUN messages and ChannelData. The first two bits
+                // discriminate: 00 = STUN (20-byte header + msg length),
+                // 01 = ChannelData (channel number 0x4000..=0x7FFF + length).
+                let mut head = [0u8; 4];
                 let mut stream = read.lock().await;
-                stream.read_exact(&mut header).await?;
-                let len = u16::from_be_bytes(header) as usize;
-                let mut offset = 0;
-                while offset < len {
-                    let read = stream.read(&mut buf[offset..len]).await?;
-                    if read == 0 {
-                        return Err(RtcError::Internal(format!("TURN TCP stream closed")));
-                    }
-                    offset += read;
+                stream.read_exact(&mut head).await?;
+                let first = u16::from_be_bytes([head[0], head[1]]);
+                let is_channel_data = (0x4000..=0x7FFF).contains(&first);
+                if !is_channel_data && head[0] & 0xC0 != 0 {
+                    return Err(RtcError::Internal(format!(
+                        "TURN TCP frame with invalid STUN discriminator: {:#04x}",
+                        head[0]
+                    )));
                 }
-                Ok(len)
+                let declared = u16::from_be_bytes([head[2], head[3]]) as usize;
+                let (frame_len, trailing) = if is_channel_data {
+                    // RFC 5766 §11.5 / RFC 8656 §12.4: over a stream transport
+                    // ChannelData is padded to a 4-byte boundary; the padding
+                    // is not counted in the length field. Consume it, but do
+                    // not surface it (matches the UDP datagram shape).
+                    let pad = (4 - (declared % 4)) % 4;
+                    (4 + declared, pad)
+                } else {
+                    (20 + declared, 0)
+                };
+                if frame_len > buf.len() {
+                    // Drain-and-skip: relayed peer data is untrusted, and a
+                    // single oversized datagram (up to 64 KB relayed as a
+                    // Data indication / ChannelData) must not tear down the
+                    // whole TURN connection. Consume the declared frame in
+                    // chunks and report an empty read; both consumers
+                    // (request() and the relay read loop) skip empty reads.
+                    // The 4 head bytes are already consumed; drain the rest.
+                    let mut remaining = frame_len - 4;
+                    let mut scratch = [0u8; 4096];
+                    while remaining > 0 {
+                        let chunk = remaining.min(scratch.len());
+                        stream.read_exact(&mut scratch[..chunk]).await?;
+                        remaining -= chunk;
+                    }
+                    return Ok(0);
+                }
+                buf[..4].copy_from_slice(&head);
+                stream.read_exact(&mut buf[4..frame_len]).await?;
+                if trailing > 0 {
+                    let mut pad_buf = [0u8; 3];
+                    stream.read_exact(&mut pad_buf[..trailing]).await?;
+                }
+                Ok(frame_len)
             }
         }
     }
 
-    async fn request(&self, bytes: &[u8], tx_id: [u8; 12]) -> RtcResult<StunDecoded> {
+    pub(crate) async fn request(&self, bytes: &[u8], tx_id: [u8; 12]) -> RtcResult<StunDecoded> {
         if self.transport.protocol() != IceTransportProtocol::Udp {
-            self.send(bytes).await?;
-            let mut buffer = [0; MAX_STUN_MESSAGE];
-            let length = self.recv(&mut buffer).await?;
-            return StunMessage::decode(&buffer[..length]);
+            // A TCP connection is reliable: no retransmission. Keep the whole
+            // transaction inside one deadline (the old code waited forever on
+            // a silent server) and drop frames that do not answer this
+            // transaction (interleaved indications, peer ChannelData, stray
+            // responses) instead of failing the caller.
+            return timeout(DEFAULT_STUN_TIMEOUT, async {
+                self.send(bytes).await?;
+                let mut buffer = [0; MAX_STUN_MESSAGE];
+                loop {
+                    let length = self.recv(&mut buffer).await?;
+                    if length < 20 || buffer[0] & 0xC0 != 0 {
+                        continue; // ChannelData or non-STUN frame on the stream
+                    }
+                    let parsed = match StunMessage::decode(&buffer[..length]) {
+                        Ok(parsed) => parsed,
+                        Err(_) => continue,
+                    };
+                    if parsed.transaction_id == tx_id {
+                        return Ok(parsed);
+                    }
+                }
+            })
+            .await
+            .map_err(|_| RtcError::Timeout("TURN TCP transaction".into()))?;
         }
 
         // Keep the existing transaction deadline, including sends and unrelated
@@ -606,20 +701,29 @@ impl TurnClient {
     }
 
     pub(crate) async fn send_channel_data(&self, channel: u16, data: &[u8]) -> RtcResult<()> {
-        // ChannelData:
-        // 0-1: Channel Number
-        // 2-3: Length
+        // ChannelData (RFC 5766 §11 / RFC 8656 §12):
+        // 0-1: Channel Number (0x4000-0x7FFF)
+        // 2-3: Length (excludes padding)
         // 4-N: Data
-        // Padding to 4 bytes (UDP only? RFC says "The ChannelData message is not padded to a 4-byte boundary")
-        // Wait, RFC 5766 Section 11.5: "The ChannelData message is not padded to a 4-byte boundary"
-        // BUT, if using TCP, we need framing.
 
         let mut packet = Vec::with_capacity(4 + data.len());
         packet.extend_from_slice(&channel.to_be_bytes());
         packet.extend_from_slice(&(data.len() as u16).to_be_bytes());
         packet.extend_from_slice(data);
 
-        self.send(&packet).await
+        match &self.transport {
+            #[cfg(feature = "std")]
+            TurnTransport::Tcp { write, .. } => {
+                // RFC 5766 §11.5 / RFC 8656 §12.4: over a stream transport the
+                // ChannelData message MUST be padded to a 4-byte boundary.
+                while packet.len() % 4 != 0 {
+                    packet.push(0);
+                }
+                write.lock().await.write_all(&packet).await?;
+                Ok(())
+            }
+            TurnTransport::Udp { .. } => self.send(&packet).await,
+        }
     }
 }
 
@@ -654,10 +758,13 @@ enum TurnTransport {
         socket: Arc<dyn crate::platform::net::UdpSocket>,
         server: SocketAddr,
     },
+    /// A client-server TURN stream: plaintext TCP, or TLS (`turns:`). Both
+    /// share one framing path; the halves are trait objects so the variant
+    /// is agnostic to the stream type underneath.
     #[cfg(feature = "std")]
     Tcp {
-        read: Arc<Mutex<OwnedReadHalf>>,
-        write: Arc<Mutex<OwnedWriteHalf>>,
+        read: Arc<Mutex<Box<dyn AsyncRead + Send + Unpin>>>,
+        write: Arc<Mutex<Box<dyn AsyncWrite + Send + Unpin>>>,
     },
 }
 
@@ -702,4 +809,98 @@ impl Clone for TurnTransport {
             },
         }
     }
+}
+
+/// TLS client handshake for `turns:` connections.
+///
+/// Certificates are verified against the webpki trust store unless
+/// `skip_verify` is set (opt-in via
+/// [`RtcConfiguration::ice_turn_tls_skip_verify`], for self-signed
+/// development TURN servers only).
+#[cfg(feature = "turn-tls")]
+async fn tls_client_handshake(
+    stream: TcpStream,
+    host: &str,
+    skip_verify: bool,
+) -> RtcResult<tokio_rustls::client::TlsStream<TcpStream>> {
+    use std::sync::Arc as StdArc;
+
+    /// Verifier that accepts any server certificate. Only reachable through
+    /// `ice_turn_tls_skip_verify(true)`.
+    #[derive(Debug)]
+    struct AcceptAnyServerCert;
+
+    impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCert {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &rustls::pki_types::ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            // Skip-verify accepts anything, but the handshake still needs the
+            // advertised set to cover whatever algorithm the server picked.
+            use rustls::SignatureScheme as S;
+            vec![
+                S::RSA_PKCS1_SHA256,
+                S::RSA_PKCS1_SHA384,
+                S::RSA_PKCS1_SHA512,
+                S::RSA_PSS_SHA256,
+                S::RSA_PSS_SHA384,
+                S::RSA_PSS_SHA512,
+                S::ECDSA_NISTP256_SHA256,
+                S::ECDSA_NISTP384_SHA384,
+                S::ECDSA_NISTP521_SHA512,
+                S::ED25519,
+            ]
+        }
+    }
+
+    // The provider is pinned to ring explicitly: the crate tree may pull
+    // rustls in more than once (e.g. reqwest), and the implicit
+    // "default provider" selection panics when exactly one is not active.
+    let provider = StdArc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| RtcError::Internal(format!("TLS protocol versions: {e}")))?;
+    let config = if skip_verify {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(StdArc::new(AcceptAnyServerCert))
+            .with_no_client_auth()
+    } else {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        builder.with_root_certificates(roots).with_no_client_auth()
+    };
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|e| RtcError::Internal(format!("TLS server name {host:?}: {e}")))?;
+    let connector = tokio_rustls::TlsConnector::from(StdArc::new(config));
+    connector
+        .connect(server_name, stream)
+        .await
+        .map_err(|e| RtcError::Transport(format!("TURN TLS handshake: {e}")))
 }

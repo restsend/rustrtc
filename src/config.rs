@@ -732,6 +732,12 @@ pub struct RtcConfiguration {
     /// unbounded — the historical behaviour; embedders with tight call-setup
     /// windows (rtcembed's WebRTC profile) set a small bound.
     pub ice_gather_timeout: core::time::Duration,
+    /// Skip TLS certificate verification for `turns:` URIs (TURN over TLS).
+    /// Default `false` — certificates are checked against the system/webpki
+    /// trust store. Enable only for self-signed development TURN servers:
+    /// a `true` here accepts any server certificate and is vulnerable to
+    /// machine-in-the-middle attacks.
+    pub ice_turn_tls_skip_verify: bool,
     /// Timeout for the ICE nomination binding check (USE-CANDIDATE).
     /// This should be larger than `stun_timeout` to allow more retransmissions
     /// and reduce the probability of nomination failures under packet loss.
@@ -958,6 +964,7 @@ impl PartialEq for RtcConfiguration {
             && self.ssrc_start == other.ssrc_start
             && self.stun_timeout == other.stun_timeout
             && self.ice_gather_timeout == other.ice_gather_timeout
+            && self.ice_turn_tls_skip_verify == other.ice_turn_tls_skip_verify
             && self.nomination_timeout == other.nomination_timeout
             && self.nomination_grace == other.nomination_grace
             && self.ice_connection_timeout == other.ice_connection_timeout
@@ -1059,6 +1066,7 @@ impl RtcConfiguration {
             ssrc_start: crate::transports::ice::stun::random_u32(),
             stun_timeout: core::time::Duration::from_secs(5),
             ice_gather_timeout: core::time::Duration::ZERO,
+            ice_turn_tls_skip_verify: false,
             nomination_timeout: core::time::Duration::from_secs(10),
             nomination_grace: core::time::Duration::from_millis(200),
             ice_connection_timeout: core::time::Duration::from_secs(120),
@@ -1344,6 +1352,13 @@ impl RtcConfigurationBuilder {
     /// See [`RtcConfiguration::ice_gather_timeout`].
     pub fn ice_gather_timeout(mut self, timeout: core::time::Duration) -> Self {
         self.inner.ice_gather_timeout = timeout;
+        self
+    }
+
+    /// Skip TLS certificate verification for `turns:` URIs (default `false`).
+    /// See [`RtcConfiguration::ice_turn_tls_skip_verify`].
+    pub fn ice_turn_tls_skip_verify(mut self, skip: bool) -> Self {
+        self.inner.ice_turn_tls_skip_verify = skip;
         self
     }
 

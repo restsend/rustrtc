@@ -30,6 +30,36 @@ fn parse_turn_uri() {
     assert_eq!(uri.port, 3478);
     assert_eq!(uri.transport, IceTransportProtocol::Tcp);
     assert_eq!(uri.kind, IceUriKind::Turn);
+    assert!(!uri.tls, "turn: must not set the TLS flag");
+}
+
+#[cfg(feature = "turn-tls")]
+#[test]
+fn parse_turns_uri() {
+    let uri = IceServerUri::parse("turns:example.com:5349").unwrap();
+    assert_eq!(uri.host, "example.com");
+    assert_eq!(uri.port, 5349, "turns: default port");
+    assert_eq!(uri.transport, IceTransportProtocol::Tcp);
+    assert_eq!(uri.kind, IceUriKind::Turn);
+    assert!(uri.tls, "turns: must set the TLS flag");
+    assert!(IceServerUri::parse("turns:example.com:5349?transport=udp").is_err());
+}
+
+#[cfg(not(feature = "turn-tls"))]
+#[test]
+fn parse_turns_uri_rejected_without_feature() {
+    assert!(
+        IceServerUri::parse("turns:example.com:5349").is_err(),
+        "turns: must fail closed (no silent plaintext downgrade) without turn-tls"
+    );
+}
+
+#[test]
+fn parse_stuns_uri_rejected() {
+    assert!(
+        IceServerUri::parse("stuns:example.com:5349").is_err(),
+        "stuns: (STUN over TLS) is not supported and must fail loudly"
+    );
 }
 
 #[tokio::test]
@@ -238,7 +268,7 @@ async fn turn_client_can_create_permission() -> Result<()> {
     let uri = IceServerUri::parse(&turn_server.turn_url())?;
     let server =
         IceServer::new(vec![turn_server.turn_url()]).with_credential(TEST_USERNAME, TEST_PASSWORD);
-    let client = Arc::new(TurnClient::connect(&uri, false).await?);
+    let client = Arc::new(TurnClient::connect(&uri, false, false).await?);
     let creds = TurnCredentials::from_server(&server)?;
     let allocation = client.allocate(creds).await?;
     let peer = UdpSocket::bind("127.0.0.1:0").await?;
@@ -1514,7 +1544,7 @@ async fn setup_turn_transport(
     let server =
         IceServer::new(vec![turn_server.turn_url()]).with_credential(TEST_USERNAME, TEST_PASSWORD);
 
-    let client = Arc::new(TurnClient::connect(&uri, false).await?);
+    let client = Arc::new(TurnClient::connect(&uri, false, false).await?);
     let creds = TurnCredentials::from_server(&server)?;
     let alloc = client.allocate(creds).await?;
 
@@ -2347,7 +2377,7 @@ async fn test_turn_client_update_nonce_takes_effect() -> Result<()> {
     let uri = IceServerUri::parse(&turn_server.turn_url())?;
     let server =
         IceServer::new(vec![turn_server.turn_url()]).with_credential(TEST_USERNAME, TEST_PASSWORD);
-    let client = TurnClient::connect(&uri, false).await?;
+    let client = TurnClient::connect(&uri, false, false).await?;
     let creds = TurnCredentials::from_server(&server)?;
     client.allocate(creds).await?;
 
@@ -2392,7 +2422,7 @@ async fn test_turn_refresh_retries_on_stale_nonce() -> Result<()> {
     let uri = IceServerUri::parse(&turn_server.turn_url())?;
     let server =
         IceServer::new(vec![turn_server.turn_url()]).with_credential(TEST_USERNAME, TEST_PASSWORD);
-    let client = Arc::new(TurnClient::connect(&uri, false).await?);
+    let client = Arc::new(TurnClient::connect(&uri, false, false).await?);
     let creds = TurnCredentials::from_server(&server)?;
     client.allocate(creds).await?;
 
@@ -2532,7 +2562,7 @@ async fn test_turn_destroy_releases_allocation() -> Result<()> {
     let server =
         IceServer::new(vec![turn_server.turn_url()]).with_credential(TEST_USERNAME, TEST_PASSWORD);
 
-    let client = TurnClient::connect(&uri, false).await?;
+    let client = TurnClient::connect(&uri, false, false).await?;
     let creds = TurnCredentials::from_server(&server)?;
     let allocation = client.allocate(creds).await?;
     assert!(
@@ -5139,7 +5169,7 @@ async fn test_run_turn_refresh_succeeds_after_stale_nonce_via_inner() -> Result<
         IceServer::new(vec![turn_server.turn_url()]).with_credential(TEST_USERNAME, TEST_PASSWORD);
 
     // Allocate a real TURN allocation.
-    let client = Arc::new(TurnClient::connect(&uri, false).await?);
+    let client = Arc::new(TurnClient::connect(&uri, false, false).await?);
     let creds = TurnCredentials::from_server(&server)?;
     let alloc = client.allocate(creds).await?;
 
@@ -5306,7 +5336,7 @@ async fn fast_path_try_send_relays_rtp_via_turn() -> Result<()> {
         IceServer::new(vec![turn_server.turn_url()]).with_credential(TEST_USERNAME, TEST_PASSWORD);
     let creds = super::turn::TurnCredentials::from_server(&ice_server)?;
     let uri = IceServerUri::parse(&turn_server.turn_url())?;
-    let client = super::turn::TurnClient::connect(&uri, false).await?;
+    let client = super::turn::TurnClient::connect(&uri, false, false).await?;
     let alloc = client.allocate(creds).await?;
 
     // A plain UDP peer that the relayed packet must reach.
@@ -5349,7 +5379,7 @@ async fn rewrite_bridge_relays_rtp_to_turn_leg() -> Result<()> {
         IceServer::new(vec![turn_server.turn_url()]).with_credential(TEST_USERNAME, TEST_PASSWORD);
     let creds = super::turn::TurnCredentials::from_server(&ice_server)?;
     let uri = IceServerUri::parse(&turn_server.turn_url())?;
-    let turn = super::turn::TurnClient::connect(&uri, false).await?;
+    let turn = super::turn::TurnClient::connect(&uri, false, false).await?;
     let alloc = turn.allocate(creds).await?;
 
     let peer = UdpSocket::bind("127.0.0.1:0").await?;
@@ -6961,7 +6991,7 @@ async fn allocate_after_lost_response(drop_class: stun::StunClass) -> Result<()>
             }
         }
     });
-    let client = turn::TurnClient::connect(&uri, false).await?;
+    let client = turn::TurnClient::connect(&uri, false, false).await?;
     let started = tokio::time::Instant::now();
     let result = client
         .allocate(turn::TurnCredentials {
@@ -6992,7 +7022,7 @@ async fn allocate_after_lost_response(drop_class: stun::StunClass) -> Result<()>
 async fn turn_allocate_packet_loss_keeps_original_deadline() -> Result<()> {
     let socket = UdpSocket::bind("127.0.0.1:0").await?;
     let uri = IceServerUri::parse(&format!("turn:{}", socket.local_addr()?))?;
-    let client = turn::TurnClient::connect(&uri, false).await?;
+    let client = turn::TurnClient::connect(&uri, false, false).await?;
     let started = tokio::time::Instant::now();
     let result = client
         .allocate(turn::TurnCredentials {
@@ -7432,5 +7462,806 @@ async fn nat_deferred_nomination_media_soak() -> Result<()> {
         emulator.dropped[0].load(core::sync::atomic::Ordering::Relaxed),
         emulator.dropped[1].load(core::sync::atomic::Ordering::Relaxed),
     );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// TURN-over-TCP regression tests (hand-rolled mock — the webrtc-rs `turn`
+// crate has no TCP server support).
+//
+// Regression context: `TurnClient` used to speak a homemade 2-byte length
+// prefix framing on TCP for *everything*. No conforming server understands
+// it: coturn silently ignores the malformed request, the client parked
+// forever inside `recv()` (no timeout on the TCP transaction path), and the
+// TCP TURN leg could only ever be rescued by an outer gather timeout.
+// ---------------------------------------------------------------------------
+
+mod turn_tcp_mock {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex as StdMutex;
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+    use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+    const MAGIC_COOKIE: u32 = 0x2112A442;
+    const REALM: &str = "tcp-test-realm";
+    const NONCE: &str = "tcp-test-nonce";
+
+    pub(super) type Channels = Arc<StdMutex<HashMap<u16, SocketAddr>>>;
+
+    #[derive(Clone)]
+    pub(super) enum Mode {
+        /// Answer requests with a live (minimal) TURN state machine.
+        Normal,
+        /// Drain requests, never answer.
+        Silent,
+        /// Answer the first request with these frames concatenated in a
+        /// single write, then behave normally.
+        Script(Vec<Vec<u8>>),
+    }
+
+    /// Generic over the stream so plaintext TCP and TLS acceptors share the
+    /// same framing/relay logic.
+    struct ConnCtx<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> {
+        write: Arc<tokio::sync::Mutex<WriteHalf<S>>>,
+        channels: Channels,
+        relay_socket: Arc<UdpSocket>,
+    }
+
+    /// Minimal TURN server speaking RFC 5389/5766 stream framing on TCP:
+    /// bare STUN messages interleaved with 4-byte-padded ChannelData.
+    pub(super) struct TestTurnTcpServer {
+        handle: tokio::task::JoinHandle<()>,
+        pub(super) addr: SocketAddr,
+        pub(super) relay_addr: SocketAddr,
+    }
+
+    impl TestTurnTcpServer {
+        pub(super) async fn start() -> anyhow::Result<Self> {
+            Self::start_inner(Mode::Normal).await
+        }
+
+        /// Accepts the connection, reads requests, and never answers —
+        /// for the "request() must time out, not hang forever" test.
+        pub(super) async fn start_silent() -> anyhow::Result<Self> {
+            Self::start_inner(Mode::Silent).await
+        }
+
+        pub(super) async fn start_scripted(script: Vec<Vec<u8>>) -> anyhow::Result<Self> {
+            Self::start_inner(Mode::Script(script)).await
+        }
+
+        async fn start_inner(mode: Mode) -> anyhow::Result<Self> {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let relay_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+            let relay_addr = relay_socket.local_addr()?;
+
+            let task_relay = relay_socket.clone();
+            let task_mode = mode.clone();
+            let handle = tokio::spawn(async move {
+                loop {
+                    let (stream, _peer) = match listener.accept().await {
+                        Ok(v) => v,
+                        Err(_) => return,
+                    };
+                    let mode = task_mode.clone();
+                    let relay_socket = task_relay.clone();
+                    tokio::spawn(async move {
+                        serve_connection(stream, relay_socket, mode).await;
+                    });
+                }
+            });
+
+            Ok(Self {
+                handle,
+                addr,
+                relay_addr,
+            })
+        }
+
+        pub(super) fn turn_tcp_url(&self) -> String {
+            format!("turn:{}?transport=tcp", self.addr)
+        }
+
+        pub(super) async fn stop(self) {
+            self.handle.abort();
+        }
+    }
+
+    pub(super) async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        stream: S,
+        relay_socket: Arc<UdpSocket>,
+        mode: Mode,
+    ) {
+        let (mut read_half, write_half) = tokio::io::split(stream);
+        let ctx = Arc::new(ConnCtx {
+            write: Arc::new(tokio::sync::Mutex::new(write_half)),
+            channels: Arc::new(StdMutex::new(HashMap::new())),
+            relay_socket,
+        });
+
+        // Pump: datagrams arriving on the allocation's relayed socket go back
+        // to the client as ChannelData (padded, like coturn does).
+        let pump_ctx = ctx.clone();
+        let pump = tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            loop {
+                let (n, peer) = match pump_ctx.relay_socket.recv_from(&mut buf).await {
+                    Ok(v) => v,
+                    Err(_) => return,
+                };
+                let channel = pump_ctx
+                    .channels
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.iter().find(|(_, p)| **p == peer).map(|(c, _)| *c));
+                let Some(channel) = channel else { continue };
+                let mut frame = Vec::with_capacity(8 + n);
+                frame.extend_from_slice(&channel.to_be_bytes());
+                frame.extend_from_slice(&(n as u16).to_be_bytes());
+                frame.extend_from_slice(&buf[..n]);
+                while frame.len() % 4 != 0 {
+                    frame.push(0); // stream transport: pad, like coturn
+                }
+                if pump_ctx.write.lock().await.write_all(&frame).await.is_err() {
+                    return;
+                }
+            }
+        });
+
+        let mut scripted_fired = false;
+        let mut buffered: Vec<u8> = Vec::with_capacity(2048);
+        let mut chunk = [0u8; 2048];
+        loop {
+            if buffered.len() < 4 {
+                match read_half.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buffered.extend_from_slice(&chunk[..n]),
+                }
+                continue;
+            }
+            let first = u16::from_be_bytes([buffered[0], buffered[1]]);
+            let total = if (0x4000..=0x7FFF).contains(&first) {
+                // Client pads ChannelData on TCP (RFC 8656 §12.4).
+                let declared = u16::from_be_bytes([buffered[2], buffered[3]]) as usize;
+                4 + declared + (4 - (declared % 4)) % 4
+            } else if buffered.len() < 20 {
+                match read_half.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buffered.extend_from_slice(&chunk[..n]),
+                }
+                continue;
+            } else {
+                20 + u16::from_be_bytes([buffered[2], buffered[3]]) as usize
+            };
+            if buffered.len() < total {
+                match read_half.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buffered.extend_from_slice(&chunk[..n]),
+                }
+                continue;
+            }
+            let frame: Vec<u8> = buffered.drain(..total).collect();
+
+            if (0x4000..=0x7FFF).contains(&first) {
+                handle_channel_data(&ctx, &frame).await;
+                continue;
+            }
+
+            match &mode {
+                Mode::Silent => {}
+                Mode::Script(script) => {
+                    if !scripted_fired {
+                        scripted_fired = true;
+                        let mut all = Vec::new();
+                        for f in script {
+                            all.extend_from_slice(f);
+                        }
+                        let _ = ctx.write.lock().await.write_all(&all).await;
+                    } else if let Some(reply) = handle_stun_request(&ctx, &frame).await {
+                        let _ = ctx.write.lock().await.write_all(&reply).await;
+                    }
+                }
+                Mode::Normal => {
+                    if let Some(reply) = handle_stun_request(&ctx, &frame).await {
+                        let _ = ctx.write.lock().await.write_all(&reply).await;
+                    }
+                }
+            }
+        }
+        pump.abort();
+    }
+
+    /// Client->peer relay: ChannelData payload goes out through the
+    /// allocation's relayed socket to the channel-bound peer.
+    async fn handle_channel_data<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: &ConnCtx<S>, frame: &[u8]) {
+        let channel = u16::from_be_bytes([frame[0], frame[1]]);
+        let declared = u16::from_be_bytes([frame[2], frame[3]]) as usize;
+        if frame.len() < 4 + declared {
+            return;
+        }
+        let peer = ctx.channels.lock().ok().and_then(|m| m.get(&channel).copied());
+        if let Some(peer) = peer {
+            let _ = ctx.relay_socket.send_to(&frame[4..4 + declared], peer).await;
+        }
+    }
+
+    async fn handle_stun_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: &ConnCtx<S>, frame: &[u8]) -> Option<Vec<u8>> {
+        if frame.len() < 20 {
+            return None;
+        }
+        let msg_type = u16::from_be_bytes([frame[0], frame[1]]);
+        let mut txid = [0u8; 12];
+        txid.copy_from_slice(&frame[8..20]);
+        let attrs = parse_attributes(&frame[20..]);
+
+        match msg_type {
+            // Allocate request
+            0x0003 => {
+                let authenticated = attrs.iter().any(|(t, _)| *t == 0x0006); // USERNAME
+                if !authenticated {
+                    Some(error_response(
+                        0x0003,
+                        &txid,
+                        401,
+                        &[
+                            (0x0014, REALM.as_bytes().to_vec()),
+                            (0x0015, NONCE.as_bytes().to_vec()),
+                        ],
+                    ))
+                } else {
+                    let relayed = ctx.relay_socket.local_addr().ok()?;
+                    Some(success_response(
+                        0x0003,
+                        &txid,
+                        &[
+                            // XOR-RELAYED-ADDRESS (RFC 8656 §18.5, Table 5).
+                            (0x0016, xor_address(relayed, &txid)),
+                            (0x000D, 600u32.to_be_bytes().to_vec()),
+                        ],
+                    ))
+                }
+            }
+            // ChannelBind request: record channel -> peer, reply success.
+            0x0009 => {
+                let mut channel = None;
+                let mut peer = None;
+                for (t, v) in &attrs {
+                    match *t {
+                        // CHANNEL-NUMBER (RFC 8656 §18.1, Table 5).
+                        0x000C => channel = Some(u16::from_be_bytes([v[0], v[1]])),
+                        0x0012 => peer = decode_xor_address(v),
+                        _ => {}
+                    }
+                }
+                if let (Some(channel), Some(peer)) = (channel, peer)
+                    && let Ok(mut map) = ctx.channels.lock()
+                {
+                    map.insert(channel, peer);
+                }
+                Some(success_response(0x0009, &txid, &[]))
+            }
+            // CreatePermission request
+            0x0008 => Some(success_response(0x0008, &txid, &[])),
+            // Refresh request
+            0x0004 => Some(success_response(
+                0x0004,
+                &txid,
+                &[(0x000D, 600u32.to_be_bytes().to_vec())],
+            )),
+            _ => None,
+        }
+    }
+
+    fn parse_attributes(mut body: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        let mut out = Vec::new();
+        while body.len() >= 4 {
+            let t = u16::from_be_bytes([body[0], body[1]]);
+            let len = u16::from_be_bytes([body[2], body[3]]) as usize;
+            if body.len() < 4 + len {
+                break;
+            }
+            out.push((t, body[4..4 + len].to_vec()));
+            let padded = (len + 3) & !3;
+            body = &body[4 + padded..];
+        }
+        out
+    }
+
+    fn success_response(method: u16, txid: &[u8; 12], attrs: &[(u16, Vec<u8>)]) -> Vec<u8> {
+        build_message(method | 0x0100, txid, attrs)
+    }
+
+    fn error_response(method: u16, txid: &[u8; 12], code: u16, extra: &[(u16, Vec<u8>)]) -> Vec<u8> {
+        let mut err = Vec::new();
+        err.extend_from_slice(&[0, 0]);
+        // RFC 5389 §15.6: byte 2 carries the class (hundreds digit) in its
+        // low bits, byte 3 the number — 401 encodes as [0x04, 0x01].
+        err.push((code / 100) as u8);
+        err.push((code % 100) as u8);
+        err.extend_from_slice(b"Unauthorized");
+        let mut attrs = vec![(0x0009u16, err)];
+        attrs.extend_from_slice(extra);
+        build_message(method | 0x0110, txid, &attrs)
+    }
+
+    fn build_message(msg_type: u16, txid: &[u8; 12], attrs: &[(u16, Vec<u8>)]) -> Vec<u8> {
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&msg_type.to_be_bytes());
+        msg.extend_from_slice(&[0, 0]); // length placeholder
+        msg.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
+        msg.extend_from_slice(txid);
+        for (t, v) in attrs {
+            msg.extend_from_slice(&t.to_be_bytes());
+            msg.extend_from_slice(&(v.len() as u16).to_be_bytes());
+            msg.extend_from_slice(v);
+            while msg.len() % 4 != 0 {
+                msg.push(0);
+            }
+        }
+        let len = (msg.len() - 20) as u16;
+        msg[2..4].copy_from_slice(&len.to_be_bytes());
+        msg
+    }
+
+    fn xor_address(addr: SocketAddr, txid: &[u8; 12]) -> Vec<u8> {
+        let mut v = Vec::new();
+        let xport = addr.port() ^ (MAGIC_COOKIE >> 16) as u16;
+        match addr.ip() {
+            std::net::IpAddr::V4(ip) => {
+                v.extend_from_slice(&[0, 0x01]);
+                v.extend_from_slice(&xport.to_be_bytes());
+                let o = ip.octets();
+                let cookie = MAGIC_COOKIE.to_be_bytes();
+                for i in 0..4 {
+                    v.push(o[i] ^ cookie[i]);
+                }
+            }
+            std::net::IpAddr::V6(ip) => {
+                v.extend_from_slice(&[0, 0x02]);
+                v.extend_from_slice(&xport.to_be_bytes());
+                let o = ip.octets();
+                let mut xor = MAGIC_COOKIE.to_be_bytes().to_vec();
+                xor.extend_from_slice(txid);
+                for i in 0..16 {
+                    v.push(o[i] ^ xor[i]);
+                }
+            }
+        }
+        v
+    }
+
+    fn decode_xor_address(v: &[u8]) -> Option<SocketAddr> {
+        if v.len() < 8 {
+            return None;
+        }
+        let port = u16::from_be_bytes([v[2], v[3]]) ^ (MAGIC_COOKIE >> 16) as u16;
+        match v[1] {
+            0x01 => {
+                let cookie = MAGIC_COOKIE.to_be_bytes();
+                let ip = std::net::Ipv4Addr::new(
+                    v[4] ^ cookie[0],
+                    v[5] ^ cookie[1],
+                    v[6] ^ cookie[2],
+                    v[7] ^ cookie[3],
+                );
+                Some(SocketAddr::new(std::net::IpAddr::V4(ip), port))
+            }
+            _ => None,
+        }
+    }
+}
+
+use turn_tcp_mock::TestTurnTcpServer;
+
+fn dummy_allocate_request() -> (Vec<u8>, [u8; 12]) {
+    let tx_id = random_bytes::<12>();
+    let msg = StunMessage::allocate_request(tx_id, vec![StunAttribute::RequestedTransport(17)]);
+    (msg.encode(None, true).unwrap(), tx_id)
+}
+
+// Regression: TURN-over-TCP allocation completes the 401 challenge handshake
+// and reports the UDP relayed address (REQUESTED-TRANSPORT=17) even though
+// the client-server hop runs over TCP.
+#[tokio::test]
+#[serial]
+async fn turn_tcp_allocation_completes_401_handshake() -> Result<()> {
+    let server = TestTurnTcpServer::start().await?;
+    let uri = IceServerUri::parse(&server.turn_tcp_url())?;
+    let client = Arc::new(TurnClient::connect(&uri, false, false).await?);
+    let creds = TurnCredentials {
+        username: "any".into(),
+        password: "any".into(),
+    };
+    let allocation = client.allocate(creds).await?;
+    assert_eq!(allocation.relayed_address, server.relay_addr);
+    assert_eq!(
+        allocation.transport,
+        IceTransportProtocol::Udp,
+        "relay candidate transport follows REQUESTED-TRANSPORT (17 = UDP), not the TCP hop"
+    );
+    server.stop().await;
+    Ok(())
+}
+
+// Regression: STUN responses and ChannelData interleaved on one TCP stream
+// are demuxed correctly, including 4-byte ChannelData padding — the padding
+// must neither leak into the frame length nor swallow the next frame.
+#[tokio::test]
+#[serial]
+async fn turn_tcp_recv_demuxes_stun_and_channel_data() -> Result<()> {
+    let tx_id = random_bytes::<12>();
+
+    // Scripted reply: [401][padded ChannelData "binary-frame!"][401] in one write.
+    // 13-byte payload → 3 padding bytes on the wire (4-alignment).
+    let payload = b"binary-frame!";
+    let mut channel_frame = Vec::new();
+    channel_frame.extend_from_slice(&0x4242u16.to_be_bytes());
+    channel_frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    channel_frame.extend_from_slice(payload);
+    while channel_frame.len() % 4 != 0 {
+        channel_frame.push(0); // 2 padding bytes on the wire
+    }
+
+    let mut err_frame = Vec::new();
+    err_frame.extend_from_slice(&0x0113u16.to_be_bytes()); // Allocate 401
+    err_frame.extend_from_slice(&8u16.to_be_bytes());
+    err_frame.extend_from_slice(&0x2112A442u32.to_be_bytes());
+    err_frame.extend_from_slice(&tx_id);
+    err_frame.extend_from_slice(&[0x00, 0x09, 0x00, 0x04, 0x00, 0x00, 0x01, 0x91]); // ERROR-CODE 401
+
+    let server =
+        TestTurnTcpServer::start_scripted(vec![err_frame.clone(), channel_frame, err_frame.clone()])
+            .await?;
+    let uri = IceServerUri::parse(&server.turn_tcp_url())?;
+    let client = Arc::new(TurnClient::connect(&uri, false, false).await?);
+
+    let (request, _) = dummy_allocate_request();
+    client.send(&request).await?;
+
+    let mut buf = [0u8; 2048];
+
+    // Frame 1: the 401, bare STUN framing.
+    let n1 = client.recv(&mut buf).await?;
+    assert_eq!(n1, 20 + 8);
+    assert_eq!(&buf[..2], &0x0113u16.to_be_bytes());
+
+    // Frame 2: padded ChannelData — padding consumed, length is 4 + payload.
+    let n2 = client.recv(&mut buf).await?;
+    assert_eq!(&buf[..2], &0x4242u16.to_be_bytes());
+    let declared = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+    assert_eq!(declared, payload.len());
+    assert_eq!(n2, 4 + declared, "padding must not leak into the frame length");
+    assert_eq!(&buf[4..n2], payload);
+
+    // Frame 3: the second 401 — proving the padding did not swallow it.
+    let n3 = client.recv(&mut buf).await?;
+    assert_eq!(n3, 20 + 8);
+    assert_eq!(&buf[..2], &0x0113u16.to_be_bytes());
+
+    server.stop().await;
+    Ok(())
+}
+
+// Regression: a silent TURN-TCP server must produce a timeout error, not an
+// eternal park inside recv() (previously unbounded — the outer gather
+// timeout was the only rescue).
+#[tokio::test]
+#[serial]
+async fn turn_tcp_request_times_out_against_silent_server() -> Result<()> {
+    let server = TestTurnTcpServer::start_silent().await?;
+    let uri = IceServerUri::parse(&server.turn_tcp_url())?;
+    let client = Arc::new(TurnClient::connect(&uri, false, false).await?);
+    let creds = TurnCredentials {
+        username: "any".into(),
+        password: "any".into(),
+    };
+    let started = std::time::Instant::now();
+    let Err(err) = client.allocate(creds).await else {
+        panic!("allocate must fail against a silent server");
+    };
+    let elapsed = started.elapsed();
+    assert!(
+        err.is_timeout(),
+        "the failure must be a timeout, not a different error class"
+    );
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "allocate must not park forever: waited {:?}",
+        elapsed
+    );
+    server.stop().await;
+    Ok(())
+}
+
+// End-to-end over TCP: allocate -> ChannelBind -> client ChannelData reaches
+// the peer from the relayed address -> peer reply comes back as ChannelData
+// on the same stream.
+#[tokio::test]
+#[serial]
+async fn turn_tcp_channel_relay_roundtrip() -> Result<()> {
+    let server = TestTurnTcpServer::start().await?;
+    let uri = IceServerUri::parse(&server.turn_tcp_url())?;
+    let client = Arc::new(TurnClient::connect(&uri, false, false).await?);
+
+    let creds = TurnCredentials {
+        username: "any".into(),
+        password: "any".into(),
+    };
+    let allocation = client.allocate(creds).await?;
+    assert_eq!(allocation.relayed_address, server.relay_addr);
+
+    let peer = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let peer_addr = peer.local_addr()?;
+
+    let (bind_bytes, bind_tx, channel) = client.create_channel_bind_packet(peer_addr).await?;
+    let parsed = client.request(&bind_bytes, bind_tx).await?;
+    assert_eq!(parsed.class, StunClass::SuccessResponse);
+    client.add_channel(peer_addr, channel).await;
+
+    client.send_channel_data(channel, b"ping-through-tcp").await?;
+
+    let mut peer_buf = [0u8; 64];
+    let (n, from) = timeout(Duration::from_secs(3), peer.recv_from(&mut peer_buf)).await??;
+    assert_eq!(
+        from, server.relay_addr,
+        "client data must arrive from the relayed address"
+    );
+    assert_eq!(&peer_buf[..n], b"ping-through-tcp");
+
+    peer.send_to(b"pong-back", server.relay_addr).await?;
+    let mut client_buf = [0u8; 2048];
+    let n = timeout(Duration::from_secs(3), client.recv(&mut client_buf)).await??;
+    assert_eq!(
+        &client_buf[..2],
+        &channel.to_be_bytes(),
+        "peer reply must arrive as ChannelData"
+    );
+    let declared = u16::from_be_bytes([client_buf[2], client_buf[3]]) as usize;
+    assert_eq!(n, 4 + declared);
+    assert_eq!(&client_buf[4..n], b"pong-back");
+
+    server.stop().await;
+    Ok(())
+}
+
+// Integration check against a real TURN server (coturn / miuturn):
+//   RUSTRTC_TURN_TCP_URL='turn:192.168.3.9:3478?transport=tcp' \
+//   RUSTRTC_TURN_USER=admin RUSTRTC_TURN_PASS=testpass cargo test -p rustrtc \
+//   turn_tcp_integration -- --nocapture
+// Skipped silently when the variables are unset.
+#[tokio::test]
+#[serial]
+async fn turn_tcp_integration_real_server() -> Result<()> {
+    let Ok(url) = std::env::var("RUSTRTC_TURN_TCP_URL") else {
+        eprintln!("skipped: RUSTRTC_TURN_TCP_URL not set");
+        return Ok(());
+    };
+    let user = std::env::var("RUSTRTC_TURN_USER").unwrap_or_else(|_| "admin".into());
+    let pass = std::env::var("RUSTRTC_TURN_PASS").unwrap_or_else(|_| "testpass".into());
+
+    let uri = IceServerUri::parse(&url)?;
+    // RUSTRTC_TURN_TLS_INSECURE=1 accepts self-signed server certificates
+    // (the dev coturn on the pi serves TLS with one).
+    let tls_skip = std::env::var("RUSTRTC_TURN_TLS_INSECURE").is_ok();
+    let client = Arc::new(TurnClient::connect(&uri, false, tls_skip).await?);
+    let creds = TurnCredentials {
+        username: user,
+        password: pass,
+    };
+    let allocation = client.allocate(creds).await?;
+    println!("allocation: relayed={}, lifetime={}s", allocation.relayed_address, allocation.lifetime_secs);
+    assert_eq!(allocation.transport, IceTransportProtocol::Udp);
+
+    // The peer must live on an address the TURN server can route back to —
+    // discover this host's address toward the server via a connected UDP
+    // probe, then bind the peer socket on that interface.
+    let probe = UdpSocket::bind("0.0.0.0:0").await?;
+    probe.connect(format!("{}:{}", uri.host, uri.port)).await?;
+    let local_ip = probe.local_addr()?.ip();
+    drop(probe);
+    let peer = Arc::new(UdpSocket::bind((local_ip, 0)).await?);
+    let peer_addr = peer.local_addr()?;
+    println!("peer on {}", peer_addr);
+
+    client.create_permission(peer_addr).await?;
+    println!("create_permission ok");
+
+    let (bind_bytes, bind_tx, channel) = client.create_channel_bind_packet(peer_addr).await?;
+    let parsed = client.request(&bind_bytes, bind_tx).await?;
+    assert_eq!(parsed.class, StunClass::SuccessResponse, "channel bind must succeed, got error={:?} realm={:?} nonce={:?}", parsed.error_code, parsed.realm, parsed.nonce);
+    client.add_channel(peer_addr, channel).await;
+
+    client.send_channel_data(channel, b"tcp-integration").await?;
+    let mut peer_buf = [0u8; 64];
+    let (n, from) = timeout(Duration::from_secs(5), peer.recv_from(&mut peer_buf)).await??;
+    println!("peer received {} bytes from {}", n, from);
+    assert_eq!(&peer_buf[..n], b"tcp-integration");
+
+    peer.send_to(b"integration-pong", allocation.relayed_address).await?;
+    let mut client_buf = [0u8; 2048];
+    let n = timeout(Duration::from_secs(5), client.recv(&mut client_buf)).await??;
+    let declared = u16::from_be_bytes([client_buf[2], client_buf[3]]) as usize;
+    assert_eq!(&client_buf[4..4 + declared], b"integration-pong");
+    let _ = n;
+
+    println!("TURN-TCP integration roundtrip ok");
+    Ok(())
+}
+
+// Regression: a frame larger than the caller's buffer (e.g. a >16 KB peer
+// datagram relayed as ChannelData) must be drained and skipped — the TURN
+// connection survives and the following frames stay in sync.
+#[tokio::test]
+#[serial]
+async fn turn_tcp_recv_skips_oversized_frame_without_dying() -> Result<()> {
+    let tx_id = random_bytes::<12>();
+
+    // Script: [oversized padded ChannelData (declared 20_000)][401].
+    let big_declared = 20_000usize;
+    let mut big = Vec::with_capacity(4 + big_declared + 3);
+    big.extend_from_slice(&0x4242u16.to_be_bytes());
+    big.extend_from_slice(&(big_declared as u16).to_be_bytes());
+    big.resize(4 + big_declared + (4 - (big_declared % 4)) % 4, 0xAB);
+
+    let mut err_frame = Vec::new();
+    err_frame.extend_from_slice(&0x0113u16.to_be_bytes());
+    err_frame.extend_from_slice(&8u16.to_be_bytes());
+    err_frame.extend_from_slice(&0x2112A442u32.to_be_bytes());
+    err_frame.extend_from_slice(&tx_id);
+    err_frame.extend_from_slice(&[0x00, 0x09, 0x00, 0x04, 0x00, 0x00, 0x01, 0x91]);
+
+    let server = TestTurnTcpServer::start_scripted(vec![big, err_frame.clone()]).await?;
+    let uri = IceServerUri::parse(&server.turn_tcp_url())?;
+    let client = Arc::new(TurnClient::connect(&uri, false, false).await?);
+
+    let (request, _) = dummy_allocate_request();
+    client.send(&request).await?;
+
+    // A small caller buffer: the oversized frame is skipped (empty read).
+    // Every recv is deadline-bounded so a framing regression fails the test
+    // instead of parking the runner forever.
+    let mut small = [0u8; 2048];
+    let n1 = timeout(Duration::from_secs(5), client.recv(&mut small))
+        .await
+        .expect("skip read within deadline")?;
+    assert_eq!(n1, 0, "oversized frame must be drained and skipped");
+
+    // The stream is still in sync: the following 401 arrives intact.
+    let n2 = timeout(Duration::from_secs(5), client.recv(&mut small))
+        .await
+        .expect("401 within deadline")?;
+    assert_eq!(n2, 20 + 8);
+    assert_eq!(&small[..2], &0x0113u16.to_be_bytes());
+
+    server.stop().await;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `turns:` (TURN over TLS) — in-process TLS mock + roundtrip.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "turn-tls")]
+mod turn_tls_mock {
+    use super::turn_tcp_mock::{serve_connection, Channels, Mode};
+    use super::*;
+    use tokio::net::{TcpListener, UdpSocket};
+
+    /// TURN-over-TLS mock: self-signed certificate (rcgen), the same STUN
+    /// state machine as the TCP mock, wrapped in a tokio-rustls acceptor.
+    pub(super) struct TestTurnTlsServer {
+        handle: tokio::task::JoinHandle<()>,
+        pub(super) addr: SocketAddr,
+        pub(super) relay_addr: SocketAddr,
+    }
+
+    impl TestTurnTlsServer {
+        pub(super) async fn start() -> anyhow::Result<Self> {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let relay_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+            let relay_addr = relay_socket.local_addr()?;
+
+            let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()])
+                .map_err(|e| anyhow::anyhow!("rcgen: {e}"))?;
+            let cert = certified.cert.der().clone();
+            let key =
+                rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
+            let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+            let server_config = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| anyhow::anyhow!("rustls versions: {e}"))?
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .map_err(|e| anyhow::anyhow!("rustls cert: {e}"))?;
+            let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_config));
+
+            let task_relay = relay_socket.clone();
+            let handle = tokio::spawn(async move {
+                loop {
+                    let (stream, _peer) = match listener.accept().await {
+                        Ok(v) => v,
+                        Err(_) => return,
+                    };
+                    let mode = Mode::Normal;
+                    let relay_socket = task_relay.clone();
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let tls_stream = match acceptor.accept(stream).await {
+                            Ok(v) => v,
+                            Err(_) => return,
+                        };
+                        serve_connection(tls_stream, relay_socket, mode).await;
+                    });
+                }
+            });
+
+            Ok(Self {
+                handle,
+                addr,
+                relay_addr,
+            })
+        }
+
+        pub(super) fn turn_tls_url(&self) -> String {
+            format!("turns:{}", self.addr)
+        }
+
+        pub(super) async fn stop(self) {
+            self.handle.abort();
+        }
+    }
+}
+
+#[cfg(feature = "turn-tls")]
+use turn_tls_mock::TestTurnTlsServer;
+
+// End-to-end over TLS: allocate -> channel bind -> client ChannelData
+// reaches the peer -> peer reply comes back as ChannelData. The relay is
+// unauthenticated (skip_verify) against the self-signed mock; certificate
+// verification itself is exercised against the real coturn in the
+// integration test.
+#[cfg(feature = "turn-tls")]
+#[tokio::test]
+#[serial]
+async fn turn_tls_channel_relay_roundtrip() -> Result<()> {
+    let server = TestTurnTlsServer::start().await?;
+    let uri = IceServerUri::parse(&server.turn_tls_url())?;
+    let client = Arc::new(TurnClient::connect(&uri, false, true).await?);
+
+    let creds = TurnCredentials {
+        username: "any".into(),
+        password: "any".into(),
+    };
+    let allocation = client.allocate(creds).await?;
+    assert_eq!(allocation.relayed_address, server.relay_addr);
+    assert_eq!(allocation.transport, IceTransportProtocol::Udp);
+
+    let peer = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let peer_addr = peer.local_addr()?;
+
+    let (bind_bytes, bind_tx, channel) = client.create_channel_bind_packet(peer_addr).await?;
+    let parsed = client.request(&bind_bytes, bind_tx).await?;
+    assert_eq!(parsed.class, StunClass::SuccessResponse);
+    client.add_channel(peer_addr, channel).await;
+
+    client.send_channel_data(channel, b"tls-roundtrip").await?;
+
+    let mut peer_buf = [0u8; 64];
+    let (n, from) = timeout(Duration::from_secs(5), peer.recv_from(&mut peer_buf)).await??;
+    assert_eq!(from, server.relay_addr);
+    assert_eq!(&peer_buf[..n], b"tls-roundtrip");
+
+    peer.send_to(b"tls-pong", server.relay_addr).await?;
+    let mut client_buf = [0u8; 2048];
+    let n = timeout(Duration::from_secs(5), client.recv(&mut client_buf)).await??;
+    assert_eq!(&client_buf[..2], &channel.to_be_bytes());
+    let declared = u16::from_be_bytes([client_buf[2], client_buf[3]]) as usize;
+    assert_eq!(n, 4 + declared);
+    assert_eq!(&client_buf[4..n], b"tls-pong");
+
+    server.stop().await;
     Ok(())
 }

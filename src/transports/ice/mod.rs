@@ -6317,7 +6317,12 @@ impl IceGatherer {
         server: &IceServer,
     ) -> RtcResult<Option<IceCandidate>> {
         let credentials = TurnCredentials::from_server(server)?;
-        let client = TurnClient::connect(uri, self.config.disable_ipv6).await?;
+        let client = TurnClient::connect(
+            uri,
+            self.config.disable_ipv6,
+            self.config.ice_turn_tls_skip_verify,
+        )
+        .await?;
         let allocation = client.allocate(credentials).await?;
         let relayed_addr = allocation.relayed_address;
         debug!(
@@ -6378,6 +6383,9 @@ pub(crate) struct IceServerUri {
     host: String,
     port: u16,
     transport: IceTransportProtocol,
+    /// `turns:` (TURN over TLS) as opposed to `turn:`; only meaningful for
+    /// `IceUriKind::Turn`.
+    tls: bool,
 }
 
 impl IceServerUri {
@@ -6398,6 +6406,10 @@ impl IceServerUri {
             (host_part.to_string(), default_port_for_scheme(scheme)?)
         };
         let mut transport = default_transport_for_scheme(scheme)?;
+        // `turns:` implies TLS over TCP; RFC 7065 leaves transport=udp for
+        // DTLS-over-UDP which is not implemented — reject it instead of
+        // silently downgrading to plaintext UDP.
+        let tls = matches!(scheme, "turns");
         if !query.is_empty() {
             for pair in query.split('&') {
                 if let Some((k, v)) = pair.split_once('=')
@@ -6426,11 +6438,37 @@ impl IceServerUri {
             "turn" | "turns" => IceUriKind::Turn,
             other => return Err(RtcError::Internal(format!("unsupported scheme {}", other))),
         };
+        if kind == IceUriKind::Stun && scheme == "stuns" {
+            return Err(RtcError::Internal(format!(
+                "stuns: (STUN over TLS) is not supported; use stun: with turn: / turns: for relayed candidates"
+            )));
+        }
+        if tls && transport == IceTransportProtocol::Udp {
+            return Err(RtcError::Internal(format!(
+                "turns: with transport=udp (DTLS) is not supported; use turns: over tcp"
+            )));
+        }
+        if tls {
+            // `turns:` requires the TLS client; without the feature a silent
+            // plaintext downgrade would leak TURN credentials.
+            #[cfg(not(feature = "turn-tls"))]
+            {
+                let _ = tls;
+                return Err(RtcError::Internal(format!(
+                    "turns: (TURN over TLS) requires the `turn-tls` cargo feature"
+                )));
+            }
+            #[cfg(feature = "turn-tls")]
+            {
+                transport = IceTransportProtocol::Tcp;
+            }
+        }
         Ok(Self {
             kind,
             host,
             port,
             transport,
+            tls,
         })
     }
 
