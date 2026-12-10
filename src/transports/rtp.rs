@@ -727,6 +727,7 @@ enum ReceiverReports {
 
 pub struct RtpTransport {
     transport: Arc<IceConn>,
+    runtime_handle: Option<crate::config::RuntimeHandle>,
     srtp_session: Mutex<Option<Arc<Mutex<SrtpSession>>>>,
     listeners: Mutex<ListenerRegistry>,
     rtcp_listener: Mutex<Option<mpsc::Sender<Vec<RtcpPacket>>>>,
@@ -801,6 +802,7 @@ impl RtpTransport {
     ) -> Self {
         Self {
             transport,
+            runtime_handle: None,
             srtp_session: Mutex::new(None),
             listeners: Mutex::new(ListenerRegistry::default()),
             rtcp_listener: Mutex::new(None),
@@ -833,6 +835,14 @@ impl RtpTransport {
             srtp_pending_count: AtomicUsize::new(0),
             srtp_pending_bytes: AtomicUsize::new(0),
         }
+    }
+
+    pub(crate) fn with_runtime_handle(
+        mut self,
+        handle: Option<crate::config::RuntimeHandle>,
+    ) -> Self {
+        self.runtime_handle = handle;
+        self
     }
 
     /// Allow or stop RTP egress on this transport. RTCP keeps flowing.
@@ -1614,7 +1624,10 @@ impl RtpTransport {
         drop(state);
 
         let stats = Arc::clone(stats);
-        crate::spawn_rtc(None, tracing::Span::current(), async move {
+        crate::spawn_rtc(
+            self.runtime_handle.as_ref(),
+            tracing::Span::current(),
+            async move {
             let writes = core::pin::pin!(async move {
                 loop {
                     reports.borrow_and_update();

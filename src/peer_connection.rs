@@ -49,7 +49,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
 use core::time::Duration;
 use futures::stream::{FuturesUnordered, StreamExt};
 #[cfg_attr(not(feature = "std"), allow(unused_imports))]
-use tracing::{Instrument, debug, debug_span, trace, warn};
+use tracing::{debug, debug_span, trace, warn};
 
 /// no_std stand-ins for the std-gated transports (plan D6). DTLS, SCTP and
 /// the GCC/TWCC congestion-control loop are no_std-ready and used directly;
@@ -3447,11 +3447,14 @@ impl PeerConnection {
         if let Some(ssrc) = expected_ssrc {
             ice_conn.set_expected_ssrc(ssrc);
         }
-        let rtp_transport = Arc::new(RtpTransport::new_with_ssrc_change(
-            ice_conn.clone(),
-            self.config().keying != Keying::None,
-            self.config().enable_latching,
-        ));
+        let rtp_transport = Arc::new(
+            RtpTransport::new_with_ssrc_change(
+                ice_conn.clone(),
+                self.config().keying != Keying::None,
+                self.config().enable_latching,
+            )
+            .with_runtime_handle(self.config().runtime_handle.clone()),
+        );
         ice_conn.set_rtp_receiver(rtp_transport.clone());
         (ice_conn, rtp_transport)
     }
@@ -5560,12 +5563,13 @@ async fn monitor_transport(
                         let _ = ice_connection_state_tx.send(IceConnectionState::Disconnected);
                         let epoch = disconnect_epoch;
                         let tx = grace_tx.clone();
-                        crate::platform::task::spawn(
+                        crate::spawn_rtc(
+                            inner.config.runtime_handle.as_ref(),
+                            tracing::Span::current(),
                             async move {
                                 crate::platform::task::sleep(grace).await;
                                 let _ = tx.send(epoch);
-                            }
-                            .instrument(tracing::Span::current()),
+                            },
                         );
                         debug!(
                             "ICE Disconnected, grace timer started ({:.1}s, epoch {})",

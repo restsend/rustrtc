@@ -2089,15 +2089,24 @@ impl IceTransport {
         // Best-effort UPnP port mapping cleanup. Guarded: only spawn when a
         // tokio runtime is alive (normal close). During runtime teardown
         // (Drop) this is skipped — port mapping leases expire on the router.
-        // Detached best-effort UPnP cleanup: only possible on a live tokio
-        // runtime (normal close). During runtime teardown the handle is
-        // unavailable and the mappings are abandoned (process is exiting).
+        // Detached best-effort UPnP cleanup: prefer the PeerConnection's
+        // configured media runtime so calling `close()` from a signaling
+        // runtime never leaks tasks onto it; fall back to the caller's live
+        // runtime when unconfigured, and skip cleanly during teardown.
         #[cfg(feature = "std")]
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let upnp_clone = self.inner.gatherer.clone();
-            handle.spawn(async move {
-                upnp_clone.cleanup_upnp_mappings().await;
-            });
+        {
+            let handle = self
+                .inner
+                .config
+                .runtime_handle
+                .clone()
+                .or_else(|| tokio::runtime::Handle::try_current().ok());
+            if let Some(handle) = handle {
+                let upnp_clone = self.inner.gatherer.clone();
+                handle.spawn(async move {
+                    upnp_clone.cleanup_upnp_mappings().await;
+                });
+            }
         }
 
         let _ = self.inner.set_state(IceTransportState::Closed);
@@ -4081,7 +4090,8 @@ async fn handle_stun_request(
                     let pair2 = pair.clone();
                     let generation = use_candidate_generation;
                     let tx_id = msg.transaction_id;
-                    crate::platform::task::spawn(async move {
+                    let rt_handle = inner.config.runtime_handle.clone();
+                    crate::spawn_rtc(rt_handle.as_ref(), tracing::Span::current(), async move {
                         let mut backoff = Duration::from_millis(500);
                         let mut attempt: u64 = 0;
                         loop {

@@ -117,6 +117,11 @@ fn sdes_rekey_replay_uses_configured_runtime_handle() {
         pc_b.close();
         pc_rekey1.close();
         pc_rekey2.close();
+        assert_eq!(
+            sip_handle.metrics().num_alive_tasks(),
+            0,
+            "closing PeerConnections must not spawn cleanup tasks on the caller runtime"
+        );
     });
 
     drop(sip_rt);
