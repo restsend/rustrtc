@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.17 — 2026-12-10
+
+### Fixed
+
+- **`IceTransport::stop`, `RtpTransport` RTCP RR, and ICE timers now run on
+  the configured `runtime_handle`** instead of ambient tokio context:
+  stopping a peer connection from outside its runtime no longer panics or
+  silently misses sends, receiver reports are scheduled on the same reactor
+  as the transport, and ICE consent/transaction timers fire on the handle
+  the peer connection was built with (regression covered by
+  `tests/sdes_rekey_runtime.rs`).
+
 ## 0.6.16 — 2026-12-08
 
 ### Added
