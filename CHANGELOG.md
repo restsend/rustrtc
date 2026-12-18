@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.6.18 — 2026-12-18
+
+### Fixed
+
+- **Internal transport/SDES waits are now event-driven** (PR #106): the
+  `25 ms` / `10 ms` sleep-polling loops in `wait_for_sdes_attributes` and
+  `wait_for_rtp_transport_ready` were replaced by an internal
+  `watch::Sender<()>` signal bumped on SDP updates, primary `rtp_transport`
+  setup, and `peer_state` changes. Waits fail fast on
+  `PeerConnectionState::Failed | Closed` instead of burning their whole
+  timeout.
+- **`RtpSender::transport()` is no longer exposed before SDES/DTLS keying
+  completes** (PR #106): receiver attachment still happens pre-handshake so
+  early inbound SRTP packets are buffered and replayed, but sender attachment
+  is gated on `RtpTransport::is_handshake_complete()` (always true for plain
+  RTP; after keying for SRTP), so a `Some(...)` transport strictly means
+  "ready to protect & send". `RtpSender::set_transport` also stores the
+  transport before publishing the generation bump, so a woken send loop can
+  never observe `None`.
+- **`start_dtls` no longer reports a false `Connected`** (PR #106): if the
+  DTLS state channel closes mid-handshake the transport start now fails with
+  an error (peer connection goes to `Failed` with a disconnect reason)
+  instead of returning an empty loop set that left a zombie "Connected"
+  connection with no RTCP loop, pair monitor, or SCTP.
+- `wait_for_rtp_transport_ready` now also waits until the primary transport
+  is keyed (not merely present), so unwrapping `RtpSender::transport()`
+  after it resolves is always safe.
+- Reinvite-driven `remote_description` updates now bump the internal wake
+  signal, so a `state_signal` waiter can never miss one.
+
 ## 0.6.17 — 2026-12-10
 
 ### Fixed
