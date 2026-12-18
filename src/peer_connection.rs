@@ -894,6 +894,11 @@ struct PeerConnectionInner {
     local_description: Mutex<Option<SessionDescription>>,
     local_offer_rollback: Mutex<Option<LocalOfferRollback>>,
     remote_description: Mutex<Option<SessionDescription>>,
+    /// Event signal bumped whenever SDP descriptions, primary `rtp_transport`,
+    /// or `peer_state` change, so internal waiters wake on one receiver without
+    /// polling. Uses `send_if_modified` on `watch::Sender<()>` (zero payload,
+    /// relies on `watch`'s internal version counter, no placeholder `Receiver`).
+    state_signal: watch::Sender<()>,
     transceivers: Mutex<Vec<Arc<RtpTransceiver>>>,
     next_mid: AtomicU16,
     ice_transport: IceTransport,
@@ -1113,6 +1118,7 @@ impl PeerConnection {
         let (ice_gathering_state_tx, ice_gathering_state_rx) =
             watch::channel(IceGatheringState::New);
         let (dtls_role_tx, dtls_role_rx) = watch::channel(None);
+        let state_signal = watch::channel(()).0;
 
         let ssrc_generator = AtomicU32::new(config.ssrc_start);
 
@@ -1141,6 +1147,7 @@ impl PeerConnection {
             local_description: Mutex::new(None),
             local_offer_rollback: Mutex::new(None),
             remote_description: Mutex::new(None),
+            state_signal,
             transceivers: Mutex::new(Vec::new()),
             next_mid: AtomicU16::new(0),
             ice_transport,
@@ -1486,17 +1493,177 @@ impl PeerConnection {
         &self,
         timeout: core::time::Duration,
     ) -> RtcResult<()> {
-        let deadline = crate::platform::time::Instant::now() + timeout;
-        while crate::platform::time::Instant::now() < deadline {
-            if self.inner.rtp_transport.lock().is_some() {
-                return Ok(());
+        // Subscribe before checking so any state change racing with this check
+        // cannot be missed.
+        #[allow(unused_mut)]
+        let mut state_rx = self.inner.state_signal.subscribe();
+
+        let check = || {
+            let state = *self.inner.peer_state.borrow();
+            if matches!(
+                state,
+                PeerConnectionState::Failed | PeerConnectionState::Closed
+            ) {
+                return Some(Err(RtcError::InvalidState(format!(
+                    "Peer connection failed or closed while waiting for RTP transport: {:?}",
+                    state
+                ))));
             }
-            crate::platform::task::sleep(core::time::Duration::from_millis(10)).await;
+            if self.inner.rtp_transport.lock().is_some() {
+                return Some(Ok(()));
+            }
+            None
+        };
+
+        if let Some(res) = check() {
+            return res;
         }
 
-        Err(RtcError::InvalidState(
-            "timed out waiting for RTP transport".into(),
-        ))
+        let wait_fut = async {
+            loop {
+                if state_rx.changed().await.is_err() {
+                    return Err(RtcError::InvalidState(
+                        "RTP transport ready channel closed".into(),
+                    ));
+                }
+                if let Some(res) = check() {
+                    return res;
+                }
+            }
+        };
+
+        match crate::platform::time::with_timeout(timeout, wait_fut).await {
+            Ok(result) => result,
+            Err(_) => {
+                if let Some(res) = check() {
+                    return res;
+                }
+                Err(RtcError::InvalidState(
+                    "timed out waiting for RTP transport".into(),
+                ))
+            }
+        }
+    }
+
+    /// Wait for the sender transport of the first active (non-rejected)
+    /// transceiver matching `kind` with a sender to be attached (and keyed for
+    /// DTLS/SRTP modes).
+    ///
+    /// Returns immediately with zero awaits when the transport is already
+    /// attached. Aborts immediately if no active transceiver/sender exists for
+    /// `kind`, if the transceiver becomes rejected, or if the `PeerConnection`
+    /// enters `Failed` / `Closed`.
+    pub async fn wait_for_sender_transport(
+        &self,
+        kind: MediaKind,
+        timeout: core::time::Duration,
+    ) -> RtcResult<Arc<RtpTransport>> {
+        let (transceiver, sender) = {
+            let transceivers = self.inner.transceivers.lock();
+            if let Some((transceiver, sender)) = transceivers.iter().find_map(|t| {
+                (t.kind() == kind && !t.rejected.load(Ordering::Relaxed))
+                    .then(|| t.sender().map(|sender| (t.clone(), sender)))
+                    .flatten()
+            }) {
+                (transceiver, sender)
+            } else {
+                let any_of_kind = transceivers.iter().any(|t| t.kind() == kind);
+                if !any_of_kind {
+                    return Err(RtcError::InvalidState(format!(
+                        "no {:?} transceiver configured",
+                        kind
+                    )));
+                }
+                let all_rejected = transceivers
+                    .iter()
+                    .filter(|t| t.kind() == kind)
+                    .all(|t| t.rejected.load(Ordering::Relaxed));
+                if all_rejected {
+                    return Err(RtcError::InvalidState(format!(
+                        "{:?} transceiver is rejected",
+                        kind
+                    )));
+                }
+                return Err(RtcError::InvalidState(format!(
+                    "no {:?} sender configured",
+                    kind
+                )));
+            }
+        };
+
+        // Subscribe before checking so any attachment or state change racing
+        // with this check cannot be missed.
+        #[allow(unused_mut)]
+        let mut transport_rx = sender.subscribe_transport_change();
+        #[allow(unused_mut)]
+        let mut peer_state_rx = self.subscribe_peer_state();
+
+        let check = || {
+            let state = *self.inner.peer_state.borrow();
+            if matches!(
+                state,
+                PeerConnectionState::Failed | PeerConnectionState::Closed
+            ) {
+                return Some(Err(RtcError::InvalidState(format!(
+                    "Peer connection failed or closed: {:?}",
+                    state
+                ))));
+            }
+            if transceiver.rejected.load(Ordering::Relaxed) {
+                return Some(Err(RtcError::InvalidState(format!(
+                    "{:?} transceiver is rejected",
+                    kind
+                ))));
+            }
+            sender.transport().map(Ok)
+        };
+
+        if let Some(res) = check() {
+            return res;
+        }
+
+        let wait_fut = async {
+            loop {
+                let __which = {
+                    let __s0 = core::pin::pin!(transport_rx.changed());
+                    let __s1 = core::pin::pin!(peer_state_rx.changed());
+                    crate::platform::select::select2(__s0, __s1).await
+                };
+                if let Some(res) = check() {
+                    return res;
+                }
+                match __which {
+                    crate::platform::select::Either::A(res) => {
+                        if res.is_err() {
+                            return Err(RtcError::InvalidState(format!(
+                                "{:?} sender transport channel closed",
+                                kind
+                            )));
+                        }
+                    }
+                    crate::platform::select::Either::B(res) => {
+                        if res.is_err() {
+                            return Err(RtcError::InvalidState(
+                                "Peer state channel closed".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+        };
+
+        match crate::platform::time::with_timeout(timeout, wait_fut).await {
+            Ok(result) => result,
+            Err(_) => {
+                if let Some(res) = check() {
+                    return res;
+                }
+                Err(RtcError::Timeout(format!(
+                    "timed out waiting for {:?} sender transport",
+                    kind
+                )))
+            }
+        }
     }
 
     pub fn ice_transport(&self) -> IceTransport {
@@ -1516,22 +1683,19 @@ impl PeerConnection {
             .unwrap_or(default)
     }
 
-    fn attach_rtp_transport_to_transceiver(
+    /// Level 1 (inbound / pre-keying): attach `transport` to the transceiver's
+    /// receiver and sync inbound header extension IDs. Safe before SRTP/DTLS
+    /// keying completes so early inbound SRTP packets are buffered and replayed.
+    fn attach_rtp_receiver_to_transceiver(
         &self,
         transceiver: &Arc<RtpTransceiver>,
         transport: Arc<RtpTransport>,
     ) {
-        transceiver.set_rtp_transport(Arc::downgrade(&transport));
         let extmap = transceiver.get_extmap();
-        let _ = transceiver.update_extmap(extmap);
+        RtpTransceiver::apply_extmap_to_transport(&extmap, &transport);
 
         let sender_arc = transceiver.sender.lock().clone();
         let receiver_arc = transceiver.receiver.lock().clone();
-
-        if let Some(sender) = &sender_arc {
-            sender.set_transport(transport.clone());
-        }
-
         if let Some(receiver) = &receiver_arc {
             receiver.set_transport(
                 transport,
@@ -1542,6 +1706,36 @@ impl PeerConnection {
                 receiver.set_feedback_ssrc(sender.ssrc());
             }
         }
+    }
+
+    /// Level 2 (outbound / post-keying): record `transport` on the transceiver
+    /// and attach it to the sender. Only runs once `transport.is_srtp_ready()`
+    /// is true (always for plain RTP; after SDES/DTLS keying for SRTP), so
+    /// `sender.transport().is_some()` strictly means ready to protect & send.
+    fn attach_rtp_sender_to_transceiver(
+        &self,
+        transceiver: &Arc<RtpTransceiver>,
+        transport: Arc<RtpTransport>,
+    ) {
+        if !transport.is_srtp_ready() {
+            return;
+        }
+        transceiver.set_rtp_transport(Arc::downgrade(&transport));
+        let extmap = transceiver.get_extmap();
+        let _ = transceiver.update_extmap(extmap);
+
+        if let Some(sender) = transceiver.sender.lock().clone() {
+            sender.set_transport(transport);
+        }
+    }
+
+    fn attach_rtp_transport_to_transceiver(
+        &self,
+        transceiver: &Arc<RtpTransceiver>,
+        transport: Arc<RtpTransport>,
+    ) {
+        self.attach_rtp_receiver_to_transceiver(transceiver, transport.clone());
+        self.attach_rtp_sender_to_transceiver(transceiver, transport);
     }
 
     pub fn add_transceiver(
@@ -1588,6 +1782,7 @@ impl PeerConnection {
         if matches!(kind, MediaKind::Audio | MediaKind::Video | MediaKind::Image)
             && !self.inner.config.connectivity.is_direct()
             && let Some(transport) = self.inner.rtp_transport.lock().as_ref()
+            && transport.is_srtp_ready()
         {
             transceiver.set_rtp_transport(Arc::downgrade(transport));
         }
@@ -1689,8 +1884,10 @@ impl PeerConnection {
 
         transceiver.set_sender(Some(sender.clone()));
         if let Some(transport) = transport {
+            let ready = transport.is_srtp_ready();
             self.attach_rtp_transport_to_transceiver(&transceiver, transport);
-            if self.signaling_state() == SignalingState::Stable
+            if ready
+                && self.signaling_state() == SignalingState::Stable
                 && let (Some(local), Some(remote)) =
                     (self.local_description(), self.remote_description())
             {
@@ -1829,6 +2026,7 @@ impl PeerConnection {
             }
         }
         *self.inner.local_description.lock() = Some(rollback.description);
+        self.inner.notify_state_changed();
         let _ = self.inner.signaling_state.send(SignalingState::Stable);
         Ok(())
     }
@@ -2009,6 +2207,7 @@ impl PeerConnection {
             }
         }
         *self.inner.local_description.lock() = Some(desc);
+        self.inner.notify_state_changed();
         // The answerer starts gathering in set_remote_description (JSEP,
         // RFC 9429, starts it at setLocalDescription), so it can complete
         // before this: the gathering loop then found no local description to
@@ -2462,6 +2661,7 @@ impl PeerConnection {
 
         if previous_remote.is_some() && !media_parameters_changed {
             *self.inner.remote_description.lock() = Some(desc);
+            self.inner.notify_state_changed();
             debug!(
                 "Remote SDP media parameters unchanged; updated signaling state without reconfiguring transports"
             );
@@ -2741,9 +2941,12 @@ impl PeerConnection {
                     if !self.inner.config.connectivity.is_direct() {
                         let transport_guard = self.inner.rtp_transport.lock();
                         if let Some(transport) = &*transport_guard {
-                            // Record it on the transceiver too, so a sender
-                            // installed later via set_sender is connected.
-                            t.set_rtp_transport(Arc::downgrade(transport));
+                            // Record it on the transceiver once keyed, so a sender
+                            // installed later via set_sender is never wired to an
+                            // unkeyed DTLS transport.
+                            if transport.is_srtp_ready() {
+                                t.set_rtp_transport(Arc::downgrade(transport));
+                            }
                             receiver.set_transport(
                                 transport.clone(),
                                 Some(Arc::downgrade(&self.inner.events)),
@@ -2869,6 +3072,7 @@ impl PeerConnection {
             let mut remote = self.inner.remote_description.lock();
             *remote = Some(desc.clone());
         }
+        self.inner.notify_state_changed();
 
         // Remote description is visible now — safe to wake start_transport (see the
         // note above where the role is decided).
@@ -2963,32 +3167,69 @@ impl PeerConnection {
         inner: &Arc<PeerConnectionInner>,
         timeout: core::time::Duration,
     ) -> RtcResult<usize> {
-        let deadline = crate::platform::time::Instant::now() + timeout;
-        loop {
-            {
-                let remote = inner.remote_description.lock();
-                let local = inner.local_description.lock();
-                if let (Some(local), Some(remote)) = (local.as_ref(), remote.as_ref()) {
-                    let index = sdes_primary_index(local, remote);
-                    let local_ready = local
-                        .media_sections
-                        .get(index)
-                        .is_some_and(|m| !m.get_crypto_attributes().is_empty());
-                    let remote_ready = remote
-                        .media_sections
-                        .get(index)
-                        .is_some_and(|m| !m.get_crypto_attributes().is_empty());
-                    if local_ready && remote_ready {
-                        return Ok(index);
-                    }
+        let ready_index = || {
+            let remote = inner.remote_description.lock();
+            let local = inner.local_description.lock();
+            if let (Some(local), Some(remote)) = (local.as_ref(), remote.as_ref()) {
+                let index = sdes_primary_index(local, remote);
+                let local_ready = local
+                    .media_sections
+                    .get(index)
+                    .is_some_and(|m| !m.get_crypto_attributes().is_empty());
+                let remote_ready = remote
+                    .media_sections
+                    .get(index)
+                    .is_some_and(|m| !m.get_crypto_attributes().is_empty());
+                if local_ready && remote_ready {
+                    return Some(index);
                 }
             }
-            if crate::platform::time::Instant::now() >= deadline {
-                return Err(RtcError::Internal(
-                    "Timed out waiting for SDES crypto attributes".into(),
-                ));
+            None
+        };
+
+        // Subscribe before checking so any SDP or peer-state change racing
+        // with this check cannot be missed.
+        #[allow(unused_mut)]
+        let mut state_rx = inner.state_signal.subscribe();
+
+        let check = || {
+            if let Some(index) = ready_index() {
+                return Some(Ok(index));
             }
-            crate::platform::task::sleep(core::time::Duration::from_millis(25)).await;
+            if matches!(
+                *inner.peer_state.borrow(),
+                PeerConnectionState::Failed | PeerConnectionState::Closed
+            ) {
+                return Some(Err(RtcError::Internal(
+                    "Peer connection closed while waiting for SDES crypto attributes".into(),
+                )));
+            }
+            None
+        };
+
+        if let Some(res) = check() {
+            return res;
+        }
+
+        let wait_fut = async {
+            loop {
+                if state_rx.changed().await.is_err() {
+                    return Err(RtcError::Internal(
+                        "Description channel closed while waiting for SDES crypto attributes"
+                            .into(),
+                    ));
+                }
+                if let Some(res) = check() {
+                    return res;
+                }
+            }
+        };
+
+        match crate::platform::time::with_timeout(timeout, wait_fut).await {
+            Ok(result) => result,
+            Err(_) => ready_index().ok_or_else(|| {
+                RtcError::Internal("Timed out waiting for SDES crypto attributes".into())
+            }),
         }
     }
 
@@ -3032,25 +3273,19 @@ impl PeerConnection {
         let pair_rx = self.inner.ice_transport.subscribe_selected_pair();
 
         *self.inner.rtp_transport.lock() = Some(rtp_transport.clone());
+        self.inner.notify_state_changed();
         self.attach_registered_observers(&rtp_transport);
         self.sync_transport_send_gates();
 
         {
+            // Stage 2 (Level 1): attach receivers early so inbound SRTP packets
+            // arriving during SDES/DTLS keying are buffered and replayed.
+            // Outbound senders (Level 2) attach in Stage 4 after keying finishes.
             let transceivers = self.inner.transceivers.lock();
             for t in transceivers.iter() {
                 let selected_transport =
                     self.rtp_transport_for_transceiver_or(t, rtp_transport.clone());
-                // Store transport reference for late senders
-                t.set_rtp_transport(Arc::downgrade(&selected_transport));
-
-                let receiver_arc = t.receiver.lock().clone();
-                if let Some(receiver) = &receiver_arc {
-                    receiver.set_transport(
-                        selected_transport,
-                        Some(Arc::downgrade(&self.inner.events)),
-                        Some(Arc::downgrade(t)),
-                    );
-                }
+                self.attach_rtp_receiver_to_transceiver(t, selected_transport);
             }
         }
 
@@ -3618,8 +3853,13 @@ impl PeerConnection {
             if let Some(transport) = transport
                 && (!transport.has_srtp() || (negotiated && keys_changed(section_idx)))
             {
-                if let Err(e) = self.setup_sdes(&transport, section_idx) {
-                    warn!("SDES keying of m-line {} failed: {}", section_idx, e);
+                match self.setup_sdes(&transport, section_idx) {
+                    Ok(()) => {
+                        self.attach_rtp_sender_to_transceiver(&transceiver, transport);
+                    }
+                    Err(e) => {
+                        warn!("SDES keying of m-line {} failed: {}", section_idx, e);
+                    }
                 }
             }
         }
@@ -4011,6 +4251,7 @@ impl PeerConnection {
         let dtls_keying: Pin<Box<dyn Future<Output = ()> + Send>> =
             if self.config().keying == Keying::Dtls {
                 Box::pin(self.dtls_keying_of_media_transport(
+                    Arc::downgrade(transceiver),
                     ice_transport.clone(),
                     ice_conn.clone(),
                     rtp_transport.clone(),
@@ -4053,6 +4294,7 @@ impl PeerConnection {
     /// lives, and closes the DTLS transport when it is dropped.
     fn dtls_keying_of_media_transport(
         &self,
+        transceiver_weak: Weak<RtpTransceiver>,
         ice_transport: IceTransport,
         ice_conn: Arc<IceConn>,
         rtp_transport: Arc<RtpTransport>,
@@ -4105,7 +4347,14 @@ impl PeerConnection {
                 )
                 .await
             {
-                Ok(dtls) => dtls.map(|(dtls, _)| dtls),
+                Ok(dtls) => {
+                    if dtls.is_some()
+                        && let Some(transceiver) = transceiver_weak.upgrade()
+                    {
+                        pc.attach_rtp_sender_to_transceiver(&transceiver, rtp_transport.clone());
+                    }
+                    dtls.map(|(dtls, _)| dtls)
+                }
                 Err(e) => {
                     warn!("DTLS keying of an m-line transport failed: {}", e);
                     None
@@ -7107,14 +7356,23 @@ impl PeerConnectionInner {
         id.to_string()
     }
 
+    fn notify_state_changed(&self) {
+        let _ = self.state_signal.send_if_modified(|_| true);
+    }
+
     fn set_peer_state(&self, next: PeerConnectionState) {
+        let mut changed = false;
         let _ = self.peer_state.send_if_modified(|state| {
             if *state == PeerConnectionState::Closed {
                 return false;
             }
             *state = next;
+            changed = true;
             true
         });
+        if changed {
+            self.notify_state_changed();
+        }
     }
 
     fn close_with_reason(&self, reason: DisconnectReason) {
@@ -7793,9 +8051,10 @@ impl RtpTransceiver {
             // Before the send loop can start below.
             s.set_send_enabled(self.send_permitted.load(Ordering::Relaxed));
             s.set_rtcp_enabled(!self.rejected.load(Ordering::Relaxed));
-            // If transport is already established, connect the sender to it
+            // If transport is already keyed/ready, connect the sender to it.
             if let Some(weak_transport) = self.rtp_transport.lock().as_ref()
                 && let Some(transport) = weak_transport.upgrade()
+                && transport.is_srtp_ready()
             {
                 debug!(
                     "set_sender: connecting late sender ssrc={} to existing transport",
@@ -7904,6 +8163,26 @@ impl RtpTransceiver {
         Ok(())
     }
 
+    fn apply_extmap_to_transport(extmap: &BTreeMap<u8, String>, transport: &RtpTransport) {
+        let id = extmap
+            .iter()
+            .find(|(_, uri)| uri.as_str() == crate::sdp::ABS_SEND_TIME_URI)
+            .map(|(id, _)| *id);
+        transport.set_abs_send_time_extension_id(id);
+
+        let id = extmap
+            .iter()
+            .find(|(_, uri)| uri.contains("rtp-stream-id"))
+            .map(|(id, _)| *id);
+        transport.set_rid_extension_id(id);
+
+        let id = extmap
+            .iter()
+            .find(|(_, uri)| uri.as_str() == crate::sdp::SDES_MID_URI)
+            .map(|(id, _)| *id);
+        transport.set_sdes_mid_extension_id(id);
+    }
+
     /// Update RTP header extension mapping for reinvite scenarios
     pub fn update_extmap(&self, new_extmap: BTreeMap<u8, String>) -> RtcResult<()> {
         let mut extmap = self.extmap.write();
@@ -7921,23 +8200,7 @@ impl RtpTransceiver {
         if let Some(weak_transport) = self.rtp_transport.lock().as_ref()
             && let Some(transport) = weak_transport.upgrade()
         {
-            let id = extmap
-                .iter()
-                .find(|(_, uri)| uri.as_str() == crate::sdp::ABS_SEND_TIME_URI)
-                .map(|(id, _)| *id);
-            transport.set_abs_send_time_extension_id(id);
-
-            let id = extmap
-                .iter()
-                .find(|(_, uri)| uri.contains("rtp-stream-id"))
-                .map(|(id, _)| *id);
-            transport.set_rid_extension_id(id);
-
-            let id = extmap
-                .iter()
-                .find(|(_, uri)| uri.as_str() == crate::sdp::SDES_MID_URI)
-                .map(|(id, _)| *id);
-            transport.set_sdes_mid_extension_id(id);
+            Self::apply_extmap_to_transport(&extmap, &transport);
         }
 
         // Propagate sdes:mid to the sender so it auto-injects the extension on every outgoing packet
@@ -8254,6 +8517,12 @@ impl RtpSender {
         self.transport.lock().clone()
     }
 
+    /// Subscribe to transport attachment / replacement notifications.
+    /// The watch value increments after [`Self::transport`] has been updated.
+    pub fn subscribe_transport_change(&self) -> watch::Receiver<u64> {
+        self.transport_change_tx.subscribe()
+    }
+
     pub fn track_id(&self) -> &str {
         &self.track_id
     }
@@ -8345,14 +8614,16 @@ impl RtpSender {
             }
         }
 
+        transport.register_send_stats(self.ssrc, &self.send_stats);
+        *self.transport.lock() = Some(transport.clone());
+
+        // Publish after storing `self.transport` so waiters woken by
+        // `transport_change_tx` always observe the attached transport.
         let generation = self
             .transport_generation
             .fetch_add(1, Ordering::SeqCst)
             .wrapping_add(1);
         let _ = self.transport_change_tx.send(generation);
-
-        transport.register_send_stats(self.ssrc, &self.send_stats);
-        *self.transport.lock() = Some(transport.clone());
 
         // Wake any previous send-loop task so it (and the Arc<RtpTransport> +
         // interceptors it holds) can drain immediately instead of potentially
@@ -18122,6 +18393,270 @@ a=mid:0
         assert!(
             weak_track.upgrade().is_none(),
             "media track still pinned after close and send-loop exit"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_sender_transport_wakes_immediately_and_fails_fast() {
+        let mut cfg = RtcConfiguration::sip();
+        cfg.bind_ips = vec!["127.0.0.1".parse().unwrap()];
+        let pc = PeerConnection::new(cfg.clone());
+
+        // Missing transceiver fails fast without burning timeout.
+        let started = std::time::Instant::now();
+        let err = pc
+            .wait_for_sender_transport(MediaKind::Video, core::time::Duration::from_secs(5))
+            .await;
+        assert!(err.is_err());
+        assert!(started.elapsed() < core::time::Duration::from_millis(100));
+
+        // Add audio track; wait_for_sender_transport wakes as soon as negotiation
+        // attaches the sender transport.
+        let (_src, track, _) =
+            crate::media::track::sample_track(crate::media::frame::MediaKind::Audio, 16);
+        pc.add_track(
+            track,
+            RtpCodecParameters {
+                payload_type: 0,
+                clock_rate: 8000,
+                channels: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let peer = PeerConnection::new(cfg.clone());
+        let (_peer_src, peer_track, _) =
+            crate::media::track::sample_track(crate::media::frame::MediaKind::Audio, 16);
+        peer.add_track(
+            peer_track,
+            RtpCodecParameters {
+                payload_type: 0,
+                clock_rate: 8000,
+                channels: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let offer = pc.create_offer().await.unwrap();
+        pc.set_local_description(offer.clone()).unwrap();
+        peer.set_remote_description(offer).await.unwrap();
+        let answer = peer.create_answer().await.unwrap();
+        peer.set_local_description(answer.clone()).unwrap();
+
+        let pc_for_sdp = pc.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+            pc_for_sdp.set_remote_description(answer).await.unwrap();
+        });
+
+        let wake_started = std::time::Instant::now();
+        let transport = pc
+            .wait_for_sender_transport(MediaKind::Audio, core::time::Duration::from_secs(5))
+            .await
+            .expect("sender transport should attach");
+        assert!(
+            wake_started.elapsed() < core::time::Duration::from_millis(200),
+            "expected prompt event-driven wake, elapsed={:?}",
+            wake_started.elapsed()
+        );
+
+        // Fast path: already attached returns the same transport immediately.
+        let fast = pc
+            .wait_for_sender_transport(MediaKind::Audio, core::time::Duration::from_millis(1))
+            .await
+            .expect("fast path should return attached transport");
+        assert!(Arc::ptr_eq(&transport, &fast));
+
+        pc.close();
+        peer.close();
+
+        // Rejected transceiver fails fast.
+        let rejected_pc = PeerConnection::new(cfg.clone());
+        let (_rsrc, rtrack, _) =
+            crate::media::track::sample_track(crate::media::frame::MediaKind::Video, 16);
+        rejected_pc
+            .add_track(
+                rtrack,
+                RtpCodecParameters {
+                    payload_type: 96,
+                    clock_rate: 90000,
+                    channels: 0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        rejected_pc.get_transceivers()[0].set_rejected(true);
+        let rejected_started = std::time::Instant::now();
+        let err = rejected_pc
+            .wait_for_sender_transport(MediaKind::Video, core::time::Duration::from_secs(5))
+            .await;
+        assert!(err.is_err());
+        assert!(rejected_started.elapsed() < core::time::Duration::from_millis(100));
+
+        // Multi-slot: a rejected first slot followed by an active second slot
+        // with a sender resolves the active slot's transport.
+        let active_transceiver = rejected_pc
+            .add_transceiver(MediaKind::Video, TransceiverDirection::SendRecv);
+        let (_asrc, atrack, _) =
+            crate::media::track::sample_track(crate::media::frame::MediaKind::Video, 16);
+        let active_sender = RtpSender::builder(atrack, 4242)
+            .params(RtpCodecParameters {
+                payload_type: 96,
+                clock_rate: 90000,
+                channels: 0,
+                ..Default::default()
+            })
+            .build();
+        active_transceiver.set_sender(Some(active_sender.clone()));
+        let socket = std::sync::Arc::new(
+            tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        );
+        let (_sock_tx, sock_rx) =
+            watch::channel(Some(crate::transports::ice::IceSocketWrapper::Udp(socket)));
+        let ice_conn = crate::transports::ice::conn::IceConn::new(
+            sock_rx,
+            "127.0.0.1:9".parse().unwrap(),
+            None,
+        );
+        let expected_transport = Arc::new(RtpTransport::new(ice_conn, false));
+        let sender_for_attach = active_sender.clone();
+        let transport_for_attach = expected_transport.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+            sender_for_attach.set_transport(transport_for_attach);
+        });
+        let got = rejected_pc
+            .wait_for_sender_transport(MediaKind::Video, core::time::Duration::from_secs(2))
+            .await
+            .expect("should skip rejected first slot and resolve active second slot");
+        assert!(Arc::ptr_eq(&got, &expected_transport));
+        rejected_pc.close();
+
+        // Closing while waiting fails fast instead of waiting for timeout.
+        let closing_pc = PeerConnection::new(cfg.clone());
+        let (_csrc, ctrack, _) =
+            crate::media::track::sample_track(crate::media::frame::MediaKind::Audio, 16);
+        closing_pc
+            .add_track(
+                ctrack,
+                RtpCodecParameters {
+                    payload_type: 0,
+                    clock_rate: 8000,
+                    channels: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let pc_to_close = closing_pc.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+            pc_to_close.close();
+        });
+        let close_started = std::time::Instant::now();
+        let err = closing_pc
+            .wait_for_sender_transport(MediaKind::Audio, core::time::Duration::from_secs(5))
+            .await;
+        assert!(err.is_err());
+        assert!(
+            close_started.elapsed() < core::time::Duration::from_millis(200),
+            "close should abort wait immediately, elapsed={:?}",
+            close_started.elapsed()
+        );
+
+        // Timeout returns RtcError::Timeout.
+        let idle_pc = PeerConnection::new(cfg);
+        let (_isrc, itrack, _) =
+            crate::media::track::sample_track(crate::media::frame::MediaKind::Audio, 16);
+        idle_pc
+            .add_track(
+                itrack,
+                RtpCodecParameters {
+                    payload_type: 0,
+                    clock_rate: 8000,
+                    channels: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let err = match idle_pc
+            .wait_for_sender_transport(MediaKind::Audio, core::time::Duration::from_millis(20))
+            .await
+        {
+            Ok(_) => panic!("idle pc should time out"),
+            Err(err) => err,
+        };
+        assert!(err.is_timeout(), "expected Timeout error, got {err:?}");
+        idle_pc.close();
+    }
+
+    #[tokio::test]
+    async fn wait_for_sdes_attributes_wakes_immediately_on_local_description() {
+        let mut cfg = RtcConfiguration::sip();
+        cfg.keying = crate::config::Keying::Sdes;
+        cfg.bind_ips = vec!["127.0.0.1".parse().unwrap()];
+
+        let offerer = PeerConnection::new(cfg.clone());
+        let answerer = PeerConnection::new(cfg);
+        for pc in [&offerer, &answerer] {
+            let (_src, track, _) =
+            crate::media::track::sample_track(crate::media::frame::MediaKind::Audio, 16);
+            pc.add_track(
+                track,
+                RtpCodecParameters {
+                    payload_type: 0,
+                    clock_rate: 8000,
+                    channels: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+
+        let offer = offerer.create_offer().await.unwrap();
+        offerer.set_local_description(offer.clone()).unwrap();
+        // Remote offer starts `start_transport` -> `wait_for_sdes_attributes`
+        // before the local answer exists.
+        answerer.set_remote_description(offer).await.unwrap();
+        let answer = answerer.create_answer().await.unwrap();
+
+        let started = std::time::Instant::now();
+        answerer.set_local_description(answer).unwrap();
+        let transport = answerer
+            .wait_for_sender_transport(MediaKind::Audio, core::time::Duration::from_secs(2))
+            .await
+            .expect("SDES answerer transport should attach immediately after set_local_description");
+        assert!(transport.has_srtp(), "SDES transport must be keyed");
+        assert!(
+            started.elapsed() < core::time::Duration::from_millis(100),
+            "SDES wake should be event-driven, elapsed={:?}",
+            started.elapsed()
+        );
+
+        offerer.close();
+        answerer.close();
+    }
+
+    #[tokio::test]
+    async fn wait_for_rtp_transport_ready_fails_fast_on_close() {
+        let mut cfg = RtcConfiguration::sip();
+        cfg.bind_ips = vec!["127.0.0.1".parse().unwrap()];
+        let pc = PeerConnection::new(cfg);
+        let pc_to_close = pc.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+            pc_to_close.close();
+        });
+        let started = std::time::Instant::now();
+        let err = pc
+            .wait_for_rtp_transport_ready(core::time::Duration::from_secs(5))
+            .await;
+        assert!(err.is_err());
+        assert!(
+            started.elapsed() < core::time::Duration::from_millis(200),
+            "wait_for_rtp_transport_ready should fail fast on close, elapsed={:?}",
+            started.elapsed()
         );
     }
 }

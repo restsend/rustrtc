@@ -900,6 +900,12 @@ impl RtpTransport {
         self.srtp_session.lock().is_some()
     }
 
+    /// Whether this transport is ready to send RTP (either SRTP is not
+    /// required, or SRTP keys have already been installed).
+    pub(crate) fn is_srtp_ready(&self) -> bool {
+        !self.srtp_required || self.has_srtp()
+    }
+
     pub fn start_srtp(&self, srtp_session: SrtpSession) {
         let mut session = self.srtp_session.lock();
         *session = Some(Arc::new(Mutex::new(srtp_session)));
