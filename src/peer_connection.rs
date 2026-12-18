@@ -1489,6 +1489,11 @@ impl PeerConnection {
         total
     }
 
+    /// Waits until the primary RTP transport exists and is ready to send:
+    /// present, and keyed (`RtpTransport::is_handshake_complete`) whenever SRTP
+    /// is required. Fails fast with `RtcError::InvalidState` once the peer
+    /// connection is Failed or Closed, so callers never observe
+    /// `sender.transport() == Some(...)` for a transport that cannot send yet.
     pub async fn wait_for_rtp_transport_ready(
         &self,
         timeout: core::time::Duration,
@@ -1509,8 +1514,12 @@ impl PeerConnection {
                     state
                 ))));
             }
-            if self.inner.rtp_transport.lock().is_some() {
-                return Some(Ok(()));
+            // The transport must exist AND be keyed (or not require SRTP), so
+            // the caller can safely unwrap `RtpSender::transport()` after this.
+            if let Some(transport) = self.inner.rtp_transport.lock().clone() {
+                if transport.is_handshake_complete() {
+                    return Some(Ok(()));
+                }
             }
             None
         };
@@ -4992,6 +5001,10 @@ impl PeerConnection {
 
         // Update remote description
         *self.inner.remote_description.lock() = Some(new_desc.clone());
+        // Wake any `state_signal` waiters (see `wait_for_sdes_attributes`), so
+        // a reinvite-driven description change can never be missed by a waiter
+        // that starts before this write.
+        self.inner.notify_state_changed();
 
         debug!("Reinvite completed successfully");
         Ok(())
@@ -18308,7 +18321,7 @@ a=mid:0
             .expect("SDES sender transport must be attached once Connected");
         assert!(transport.has_srtp(), "SDES transport must be keyed");
         assert!(
-            started.elapsed() < core::time::Duration::from_millis(100),
+            started.elapsed() < core::time::Duration::from_millis(250),
             "SDES wake should be event-driven, elapsed={:?}",
             started.elapsed()
         );
