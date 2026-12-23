@@ -396,3 +396,196 @@ fn test_handshake_state_transitions() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_dtls_server_rejects_wrong_client_fingerprint() -> Result<()> {
+    let client_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let server_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+
+    let client_addr = client_socket.local_addr()?;
+    let server_addr = server_socket.local_addr()?;
+
+    let (client_socket_tx, _) = watch::channel(Some(IceSocketWrapper::Udp(client_socket.clone())));
+    let client_conn = IceConn::new(client_socket_tx.subscribe(), server_addr, None);
+
+    let (server_socket_tx, _) = watch::channel(Some(IceSocketWrapper::Udp(server_socket.clone())));
+    let server_conn = IceConn::new(server_socket_tx.subscribe(), client_addr, None);
+
+    let client_cert = generate_unique_certificate()?;
+    let server_cert = generate_unique_certificate()?;
+    let wrong_client_cert = generate_unique_certificate()?;
+    let server_fingerprint = fingerprint_from_der(&server_cert.certificate[0]);
+    let wrong_client_fingerprint = fingerprint_from_der(&wrong_client_cert.certificate[0]);
+
+    let (client_dtls, _client_rx, client_runner) = DtlsTransport::new(
+        client_conn.clone(),
+        client_cert,
+        true,
+        1500,
+        Some(server_fingerprint),
+    )
+    .await?;
+    tokio::spawn(client_runner);
+
+    // Server expects a different client fingerprint — must reject the client's
+    // Certificate and abort the handshake (RFC 5763 §5).
+    let (server_dtls, _server_rx, server_runner) = DtlsTransport::new(
+        server_conn.clone(),
+        server_cert,
+        false,
+        1500,
+        Some(wrong_client_fingerprint),
+    )
+    .await?;
+    tokio::spawn(server_runner);
+
+    tokio::spawn({
+        let socket = client_socket.clone();
+        let conn = client_conn.clone();
+        async move {
+            let mut buf = vec![0u8; 2048];
+            let mut marshal_buf = Vec::new();
+            while let Ok((len, addr)) = socket.recv_from(&mut buf).await {
+                let packet = Bytes::copy_from_slice(&buf[..len]);
+                conn.receive(packet, addr, &mut marshal_buf).await;
+            }
+        }
+    });
+    tokio::spawn({
+        let socket = server_socket.clone();
+        let conn = server_conn.clone();
+        async move {
+            let mut buf = vec![0u8; 2048];
+            let mut marshal_buf = Vec::new();
+            while let Ok((len, addr)) = socket.recv_from(&mut buf).await {
+                let packet = Bytes::copy_from_slice(&buf[..len]);
+                conn.receive(packet, addr, &mut marshal_buf).await;
+            }
+        }
+    });
+
+    for (label, dtls) in [("server", &server_dtls), ("client", &client_dtls)] {
+        let mut state_rx = dtls.subscribe_state();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let state = state_rx.borrow().clone();
+            if matches!(
+                state,
+                DtlsState::Connected(..) | DtlsState::Failed | DtlsState::Closed
+            ) {
+                assert!(
+                    matches!(state, DtlsState::Failed),
+                    "{label}: expected DtlsState::Failed on client fingerprint mismatch, got {state}"
+                );
+                break;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                panic!("{label}: timed out waiting for DTLS failure");
+            }
+            tokio::time::timeout(deadline - now, state_rx.changed())
+                .await
+                .map_err(|e| dtls_err!("wait failed: {e}"))?
+                .map_err(|e| dtls_err!("watch closed: {e}"))?;
+        }
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_dtls_server_rejects_empty_client_certificate_when_fingerprint_expected() -> Result<()>
+{
+    let server_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let server_addr = server_socket.local_addr()?;
+    let (server_socket_tx, _) = watch::channel(Some(IceSocketWrapper::Udp(server_socket)));
+    let server_conn = IceConn::new(server_socket_tx.subscribe(), server_addr, None);
+    let server_cert = generate_unique_certificate()?;
+    let expected_fp = fingerprint(&generate_unique_certificate()?);
+
+    let (server_dtls, _rx, _runner) = DtlsTransport::new(
+        server_conn,
+        server_cert,
+        false,
+        1500,
+        Some(expected_fp.clone()),
+    )
+    .await?;
+
+    let mut body = BytesMut::new();
+    CertificateMessage {
+        certificates: vec![],
+    }
+    .encode(&mut body);
+    let msg = HandshakeMessage {
+        msg_type: HandshakeType::Certificate,
+        total_length: body.len() as u32,
+        message_seq: 1,
+        fragment_offset: 0,
+        fragment_length: body.len() as u32,
+        body: body.freeze(),
+    };
+
+    let mut ctx = HandshakeContext::new(Some(expected_fp))?;
+    let res = server_dtls
+        .inner
+        .handle_certificate(msg, &mut ctx, false)
+        .await;
+    assert!(
+        res.is_err(),
+        "empty client Certificate must be rejected when fingerprint is expected"
+    );
+    assert!(matches!(server_dtls.get_state(), DtlsState::Failed));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_dtls_server_rejects_finished_without_certificate_verify() -> Result<()> {
+    let server_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let server_addr = server_socket.local_addr()?;
+    let (server_socket_tx, _) = watch::channel(Some(IceSocketWrapper::Udp(server_socket)));
+    let server_conn = IceConn::new(server_socket_tx.subscribe(), server_addr, None);
+    let server_cert = generate_unique_certificate()?;
+    let client_cert = generate_unique_certificate()?;
+    let client_fp = fingerprint(&client_cert);
+
+    let (server_dtls, _rx, _runner) = DtlsTransport::new(
+        server_conn,
+        server_cert,
+        false,
+        1500,
+        Some(client_fp.clone()),
+    )
+    .await?;
+
+    let mut ctx = HandshakeContext::new(Some(client_fp))?;
+    ctx.peer_certificate = Some(client_cert.certificate[0].clone());
+    // Intentionally leave client_certificate_verified = false.
+
+    let mut body = BytesMut::new();
+    Finished {
+        verify_data: vec![0u8; 12],
+    }
+    .encode(&mut body);
+    let msg = HandshakeMessage {
+        msg_type: HandshakeType::Finished,
+        total_length: body.len() as u32,
+        message_seq: 2,
+        fragment_offset: 0,
+        fragment_length: body.len() as u32,
+        body: body.freeze(),
+    };
+    let mut raw = BytesMut::new();
+    msg.encode(&mut raw);
+
+    let res = server_dtls
+        .inner
+        .handle_finished(msg, &raw, &mut ctx, false)
+        .await;
+    assert!(
+        res.is_err(),
+        "server must reject Finished when CertificateVerify was skipped"
+    );
+    assert!(matches!(server_dtls.get_state(), DtlsState::Failed));
+    Ok(())
+}

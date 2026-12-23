@@ -158,6 +158,7 @@ async fn test_dtls_handshake_server_hello() -> Result<()> {
     let mut received_hello = false;
     let mut received_certificate = false;
     let mut received_server_key_exchange = false;
+    let mut received_certificate_request = false;
     let mut received_server_hello_done = false;
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -185,6 +186,20 @@ async fn test_dtls_handshake_server_hello() -> Result<()> {
                                         HandshakeType::ServerKeyExchange => {
                                             received_server_key_exchange = true
                                         }
+                                        HandshakeType::CertificateRequest => {
+                                            let mut body = msg.body.clone();
+                                            let req = CertificateRequest::decode(&mut body)?;
+                                            assert!(
+                                                req.certificate_types
+                                                    .contains(&CLIENT_CERT_TYPE_ECDSA_SIGN)
+                                            );
+                                            assert!(
+                                                req.supported_signature_algorithms
+                                                    .contains(&(HASH_ALGO_SHA256, SIG_ALGO_ECDSA))
+                                            );
+                                            assert!(req.certificate_authorities.is_empty());
+                                            received_certificate_request = true;
+                                        }
                                         HandshakeType::ServerHelloDone => {
                                             received_server_hello_done = true
                                         }
@@ -205,6 +220,7 @@ async fn test_dtls_handshake_server_hello() -> Result<()> {
                 if received_hello
                     && received_certificate
                     && received_server_key_exchange
+                    && received_certificate_request
                     && received_server_hello_done
                 {
                     break;
@@ -215,6 +231,7 @@ async fn test_dtls_handshake_server_hello() -> Result<()> {
         if received_hello
             && received_certificate
             && received_server_key_exchange
+            && received_certificate_request
             && received_server_hello_done
         {
             break;
@@ -226,6 +243,10 @@ async fn test_dtls_handshake_server_hello() -> Result<()> {
     assert!(
         received_server_key_exchange,
         "Should receive ServerKeyExchange"
+    );
+    assert!(
+        received_certificate_request,
+        "Should receive CertificateRequest"
     );
     assert!(received_server_hello_done, "Should receive ServerHelloDone");
 
@@ -1484,5 +1505,83 @@ async fn server_resends_final_flight_once_per_client_flight() -> Result<()> {
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         assert_eq!(ccs.load(SeqCst), want_ccs, "{case}: server CCS records");
     }
+    Ok(())
+}
+
+#[test]
+fn test_verify_certificate_verify_signature_rejects_tampering() -> Result<()> {
+    let certificate = generate_certificate()?;
+    let signing_key =
+        crypto::crypto().signing_key_from_pkcs8_der(&certificate.private_key_pkcs8)?;
+    let transcript = b"simulated-dtls-handshake-transcript-through-cke";
+    let signature = signing_key.sign(transcript)?;
+
+    let cert_verify = CertificateVerify {
+        hash_algo: HASH_ALGO_SHA256,
+        sig_algo: SIG_ALGO_ECDSA,
+        signature,
+    };
+
+    verify_certificate_verify_signature(&certificate.certificate[0], transcript, &cert_verify)?;
+
+    let mut tampered_transcript = transcript.to_vec();
+    tampered_transcript[0] ^= 0xff;
+    let err = verify_certificate_verify_signature(
+        &certificate.certificate[0],
+        &tampered_transcript,
+        &cert_verify,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("signature verification failed"));
+
+    let mut wrong_alg = cert_verify.clone();
+    wrong_alg.sig_algo = 1; // RSA instead of ECDSA
+    let err =
+        verify_certificate_verify_signature(&certificate.certificate[0], transcript, &wrong_alg)
+            .unwrap_err();
+    assert!(err.to_string().contains("Unsupported CertificateVerify"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_fatal_alert_aborts_handshake_immediately() -> Result<()> {
+    let client_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let server_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let client_addr = client_socket.local_addr()?;
+    let server_addr = server_socket.local_addr()?;
+
+    let (server_socket_tx, _) = watch::channel(Some(IceSocketWrapper::Udp(server_socket.clone())));
+    let server_conn = IceConn::new(server_socket_tx.subscribe(), client_addr, None);
+    let (server_dtls, _rx, runner) = DtlsTransport::new(
+        server_conn.clone(),
+        generate_certificate()?,
+        false,
+        1500,
+        None,
+    )
+    .await?;
+    let task = tokio::spawn(runner);
+    spawn_socket_pump(server_socket, server_conn);
+
+    // Send a fatal handshake_failure alert (level=2, desc=40).
+    let alert_record = DtlsRecord {
+        content_type: ContentType::Alert,
+        version: ProtocolVersion::DTLS_1_2,
+        epoch: 0,
+        sequence_number: 0,
+        payload: Bytes::from_static(&[ALERT_LEVEL_FATAL, ALERT_HANDSHAKE_FAILURE]),
+    };
+    let mut buf = BytesMut::new();
+    alert_record.encode(&mut buf);
+    client_socket.send_to(&buf, server_addr).await?;
+
+    // Must fail promptly — well below the 5s DTLS handshake timeout.
+    let res = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
+    assert!(
+        res.is_ok(),
+        "DTLS task did not exit promptly on fatal alert"
+    );
+    assert!(matches!(server_dtls.get_state(), DtlsState::Failed));
     Ok(())
 }

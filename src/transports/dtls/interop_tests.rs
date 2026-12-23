@@ -2,7 +2,7 @@ use super::*;
 use crate::transports::ice::IceSocketWrapper;
 use anyhow::Result;
 use dtls::cipher_suite::CipherSuiteId;
-use dtls::config::Config;
+use dtls::config::{ClientAuthType, Config, ExtendedMasterSecretType};
 use dtls::crypto::Certificate as DtlsCertificate;
 use dtls::extension::extension_use_srtp::SrtpProtectionProfile;
 use dtls::listener::listen;
@@ -449,4 +449,88 @@ async fn test_interop_openssl_client_rustrtc_server() -> Result<()> {
     drop(child.stdin.take()); // EOF → s_client sends close_notify and exits
     let _ = child.wait()?;
     connected
+}
+
+/// Foreign server (`webrtc-rs/dtls`, Pion port) sends `HelloVerifyRequest` +
+/// `CertificateRequest` (`RequireAnyClientCert`) with Extended Master Secret
+/// required; `rustrtc` in CLIENT role must answer with `Certificate` +
+/// `CertificateVerify`, verify the server's fingerprint, and exchange encrypted
+/// application data.
+#[tokio::test]
+async fn test_interop_rustrtc_client_webrtc_server_mutual_auth() -> Result<()> {
+    rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider()).ok();
+
+    let server_cert = DtlsCertificate::generate_self_signed(vec!["localhost".to_string()])?;
+    let server_fingerprint = fingerprint_from_der(server_cert.certificate[0].as_ref());
+
+    let config = Config {
+        certificates: vec![server_cert],
+        cipher_suites: vec![CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256],
+        srtp_protection_profiles: vec![SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm],
+        client_auth: ClientAuthType::RequireAnyClientCert,
+        extended_master_secret: ExtendedMasterSecretType::Require,
+        ..Default::default()
+    };
+
+    let listener = listen("127.0.0.1:0", config).await?;
+    let server_addr = listener.addr().await?;
+
+    let (peer_cert_tx, peer_cert_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        if let Ok((conn, _)) = listener.accept().await {
+            if let Some(dtls_conn) = conn.as_any().downcast_ref::<dtls::conn::DTLSConn>() {
+                let state = dtls_conn.connection_state().await;
+                if let Some(leaf) = state.peer_certificates.first() {
+                    let _ = peer_cert_tx.send(leaf.clone());
+                }
+            }
+            let mut buf = vec![0u8; 1024];
+            if let Ok(n) = conn.recv(&mut buf).await {
+                let _ = conn.send(&buf[..n]).await;
+            }
+        }
+    });
+
+    let client_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let (socket_tx, _) =
+        tokio::sync::watch::channel(Some(IceSocketWrapper::Udp(client_socket.clone())));
+    let client_conn = IceConn::new(socket_tx.subscribe(), server_addr, None);
+
+    let conn_clone = client_conn.clone();
+    let reader_clone = client_socket.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        let mut marshal_buf = Vec::new();
+        while let Ok((len, addr)) = reader_clone.recv_from(&mut buf).await {
+            let packet = Bytes::copy_from_slice(&buf[..len]);
+            conn_clone.receive(packet, addr, &mut marshal_buf).await;
+        }
+    });
+
+    let client_cert = generate_unique_certificate()?;
+    let expected_client_der = client_cert.certificate[0].clone();
+    let (client_dtls, mut incoming_rx, runner) = DtlsTransport::new(
+        client_conn,
+        client_cert,
+        true,
+        1500,
+        Some(server_fingerprint),
+    )
+    .await?;
+    tokio::spawn(runner);
+
+    wait_connected(&client_dtls, 10).await?;
+
+    // Server must actually have received and authenticated our client certificate.
+    let seen_client_der = tokio::time::timeout(Duration::from_secs(5), peer_cert_rx).await??;
+    assert_eq!(seen_client_der, expected_client_der);
+
+    let msg = b"mutual-auth-echo";
+    client_dtls.send(Bytes::from_static(msg)).await?;
+    let echo = tokio::time::timeout(Duration::from_secs(5), incoming_rx.recv())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Channel closed"))?;
+    assert_eq!(&echo[..], msg);
+
+    Ok(())
 }

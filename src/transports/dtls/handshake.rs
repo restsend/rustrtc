@@ -381,6 +381,133 @@ impl ServerHelloDone {
     }
 }
 
+/// RFC 5246 §7.4.4 / RFC 8422 §5.5 ClientCertificateType values.
+pub const CLIENT_CERT_TYPE_RSA_SIGN: u8 = 1;
+pub const CLIENT_CERT_TYPE_ECDSA_SIGN: u8 = 64;
+
+/// RFC 5246 §7.4.1.4.1 HashAlgorithm / SignatureAlgorithm values.
+pub const HASH_ALGO_SHA256: u8 = 4;
+pub const SIG_ALGO_ECDSA: u8 = 3;
+
+/// DTLS 1.2 CertificateRequest (RFC 5246 §7.4.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertificateRequest {
+    pub certificate_types: Vec<u8>,
+    pub supported_signature_algorithms: Vec<(u8, u8)>,
+    pub certificate_authorities: Vec<Vec<u8>>,
+}
+
+impl CertificateRequest {
+    pub fn encode(&self, buf: &mut BytesMut) {
+        buf.put_u8(self.certificate_types.len() as u8);
+        buf.put_slice(&self.certificate_types);
+
+        buf.put_u16((self.supported_signature_algorithms.len() * 2) as u16);
+        for &(hash, sig) in &self.supported_signature_algorithms {
+            buf.put_u8(hash);
+            buf.put_u8(sig);
+        }
+
+        let ca_total_len: usize = self
+            .certificate_authorities
+            .iter()
+            .map(|dn| 2 + dn.len())
+            .sum();
+        buf.put_u16(ca_total_len as u16);
+        for dn in &self.certificate_authorities {
+            buf.put_u16(dn.len() as u16);
+            buf.put_slice(dn);
+        }
+    }
+
+    pub fn decode(buf: &mut Bytes) -> Result<Self> {
+        if buf.is_empty() {
+            bail!("CertificateRequest too short for certificate_types length");
+        }
+        let types_len = buf.get_u8() as usize;
+        if types_len == 0 || buf.len() < types_len {
+            bail!("CertificateRequest invalid certificate_types length");
+        }
+        let certificate_types = buf.split_to(types_len).to_vec();
+
+        if buf.len() < 2 {
+            bail!("CertificateRequest too short for signature_algorithms length");
+        }
+        let sig_algs_len = buf.get_u16() as usize;
+        if sig_algs_len < 2 || !sig_algs_len.is_multiple_of(2) || buf.len() < sig_algs_len {
+            bail!("CertificateRequest invalid signature_algorithms length");
+        }
+        let mut sig_buf = buf.split_to(sig_algs_len);
+        let mut supported_signature_algorithms = Vec::with_capacity(sig_algs_len / 2);
+        while sig_buf.len() >= 2 {
+            let hash = sig_buf.get_u8();
+            let sig = sig_buf.get_u8();
+            supported_signature_algorithms.push((hash, sig));
+        }
+
+        if buf.len() < 2 {
+            bail!("CertificateRequest too short for certificate_authorities length");
+        }
+        let ca_len = buf.get_u16() as usize;
+        if buf.len() < ca_len {
+            bail!("CertificateRequest shorter than declared certificate_authorities length");
+        }
+        let mut ca_buf = buf.split_to(ca_len);
+        let mut certificate_authorities = Vec::new();
+        while !ca_buf.is_empty() {
+            if ca_buf.len() < 2 {
+                bail!("CertificateRequest CA entry missing length");
+            }
+            let dn_len = ca_buf.get_u16() as usize;
+            if dn_len == 0 || ca_buf.len() < dn_len {
+                bail!("CertificateRequest invalid CA entry length");
+            }
+            certificate_authorities.push(ca_buf.split_to(dn_len).to_vec());
+        }
+
+        Ok(Self {
+            certificate_types,
+            supported_signature_algorithms,
+            certificate_authorities,
+        })
+    }
+}
+
+/// DTLS 1.2 CertificateVerify (RFC 5246 §7.4.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertificateVerify {
+    pub hash_algo: u8,
+    pub sig_algo: u8,
+    pub signature: Vec<u8>,
+}
+
+impl CertificateVerify {
+    pub fn encode(&self, buf: &mut BytesMut) {
+        buf.put_u8(self.hash_algo);
+        buf.put_u8(self.sig_algo);
+        buf.put_u16(self.signature.len() as u16);
+        buf.put_slice(&self.signature);
+    }
+
+    pub fn decode(buf: &mut Bytes) -> Result<Self> {
+        if buf.len() < 4 {
+            bail!("CertificateVerify too short");
+        }
+        let hash_algo = buf.get_u8();
+        let sig_algo = buf.get_u8();
+        let sig_len = buf.get_u16() as usize;
+        if buf.len() < sig_len {
+            bail!("CertificateVerify shorter than declared signature length");
+        }
+        let signature = buf.split_to(sig_len).to_vec();
+        Ok(Self {
+            hash_algo,
+            sig_algo,
+            signature,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerKeyExchange {
     pub curve_type: u8,
@@ -643,6 +770,52 @@ mod tests {
         let decoded = CertificateMessage::decode(&mut encoded).unwrap();
 
         assert_eq!(decoded.certificates, message.certificates);
+        assert!(encoded.is_empty());
+    }
+
+    #[test]
+    fn test_certificate_request_encode_decode() {
+        let req = CertificateRequest {
+            certificate_types: vec![CLIENT_CERT_TYPE_ECDSA_SIGN, CLIENT_CERT_TYPE_RSA_SIGN],
+            supported_signature_algorithms: vec![(HASH_ALGO_SHA256, SIG_ALGO_ECDSA)],
+            certificate_authorities: vec![],
+        };
+
+        let mut buf = BytesMut::new();
+        req.encode(&mut buf);
+
+        let mut encoded = buf.freeze();
+        let decoded = CertificateRequest::decode(&mut encoded).unwrap();
+        assert_eq!(decoded, req);
+        assert!(encoded.is_empty());
+
+        let req_with_ca = CertificateRequest {
+            certificate_types: vec![CLIENT_CERT_TYPE_ECDSA_SIGN],
+            supported_signature_algorithms: vec![(HASH_ALGO_SHA256, SIG_ALGO_ECDSA), (4, 1)],
+            certificate_authorities: vec![vec![0x30, 0x05, 0x01, 0x02, 0x03]],
+        };
+        let mut buf = BytesMut::new();
+        req_with_ca.encode(&mut buf);
+        let mut encoded = buf.freeze();
+        let decoded = CertificateRequest::decode(&mut encoded).unwrap();
+        assert_eq!(decoded, req_with_ca);
+        assert!(encoded.is_empty());
+    }
+
+    #[test]
+    fn test_certificate_verify_encode_decode() {
+        let verify = CertificateVerify {
+            hash_algo: HASH_ALGO_SHA256,
+            sig_algo: SIG_ALGO_ECDSA,
+            signature: vec![0x30, 0x44, 0x02, 0x20, 0xaa, 0xbb],
+        };
+
+        let mut buf = BytesMut::new();
+        verify.encode(&mut buf);
+
+        let mut encoded = buf.freeze();
+        let decoded = CertificateVerify::decode(&mut encoded).unwrap();
+        assert_eq!(decoded, verify);
         assert!(encoded.is_empty());
     }
 }

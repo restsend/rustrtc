@@ -22,8 +22,9 @@ use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
 use sha2::{Digest, Sha256};
 
 use self::handshake::{
-    CertificateMessage, ClientHello, ClientKeyExchange, Finished, HandshakeMessage, HandshakeType,
-    HelloVerifyRequest, Random, ServerHello, ServerHelloDone, ServerKeyExchange,
+    CLIENT_CERT_TYPE_ECDSA_SIGN, CertificateMessage, CertificateRequest, CertificateVerify,
+    ClientHello, ClientKeyExchange, Finished, HASH_ALGO_SHA256, HandshakeMessage, HandshakeType,
+    HelloVerifyRequest, Random, SIG_ALGO_ECDSA, ServerHello, ServerHelloDone, ServerKeyExchange,
 };
 use self::record::{ContentType, DtlsRecord, ProtocolVersion};
 use crate::platform::atomic64::AtomicU64;
@@ -151,6 +152,27 @@ pub(crate) fn verify_server_key_exchange_signature(
     verifying_key
         .verify(&signed_params, &server_key_exchange.signature)
         .map_err(|e| dtls_err!("ServerKeyExchange signature verification failed: {}", e))
+}
+
+pub(crate) fn verify_certificate_verify_signature(
+    certificate_der: &[u8],
+    handshake_transcript: &[u8],
+    certificate_verify: &CertificateVerify,
+) -> Result<()> {
+    if certificate_verify.hash_algo != HASH_ALGO_SHA256
+        || certificate_verify.sig_algo != SIG_ALGO_ECDSA
+    {
+        return Err(dtls_err!(
+            "Unsupported CertificateVerify signature algorithm: ({}, {})",
+            certificate_verify.hash_algo,
+            certificate_verify.sig_algo
+        ));
+    }
+
+    let verifying_key = certificate_public_key(certificate_der)?;
+    verifying_key
+        .verify(handshake_transcript, &certificate_verify.signature)
+        .map_err(|e| dtls_err!("CertificateVerify signature verification failed: {}", e))
 }
 
 pub fn get_client_hello_extensions() -> Vec<u8> {
@@ -697,11 +719,26 @@ impl DtlsInner {
             ContentType::Alert => {
                 trace!("Received Alert: {:?}", payload);
                 if payload.len() >= 2 {
+                    let level = payload[0];
                     let description = payload[1];
                     if description == 0 {
                         // CloseNotify
                         *self.state.lock() = DtlsState::Closed;
                         let _ = self.state_tx.send(DtlsState::Closed);
+                    } else if level == ALERT_LEVEL_FATAL {
+                        // Fatal alert (RFC 5246 §7.2): stop immediately instead of
+                        // retransmitting until the handshake deadline expires.
+                        warn!(
+                            label = self.conn.label.as_deref().unwrap_or("-"),
+                            alert_description = description,
+                            "Received fatal DTLS alert from peer; aborting handshake"
+                        );
+                        *self.state.lock() = DtlsState::Failed;
+                        let _ = self.state_tx.send(DtlsState::Failed);
+                        return Err(dtls_err!(
+                            "Received fatal DTLS alert (description={})",
+                            description
+                        ));
                     }
                 }
             }
@@ -931,7 +968,7 @@ impl DtlsInner {
                     .await?;
             }
             HandshakeType::ClientKeyExchange => {
-                self.handle_client_key_exchange(msg, ctx, is_client)?;
+                self.handle_client_key_exchange(msg, ctx, is_client).await?;
             }
             HandshakeType::Finished => {
                 self.handle_finished(msg, raw_msg, ctx, is_client).await?;
@@ -944,13 +981,21 @@ impl DtlsInner {
                 self.handle_server_hello(msg, ctx, is_client)?;
             }
             HandshakeType::Certificate => {
-                self.handle_certificate(msg, ctx).await?;
+                self.handle_certificate(msg, ctx, is_client).await?;
             }
             HandshakeType::ServerKeyExchange => {
                 self.handle_server_key_exchange(msg, ctx, is_client)?;
             }
+            HandshakeType::CertificateRequest => {
+                self.handle_certificate_request(msg, ctx, is_client)?;
+            }
+            HandshakeType::CertificateVerify => {
+                self.handle_certificate_verify(msg, raw_msg, ctx, is_client)
+                    .await?;
+            }
             HandshakeType::ServerHelloDone => {
-                self.handle_server_hello_done(ctx, is_client).await?;
+                self.handle_server_hello_done(ctx, certificate, is_client)
+                    .await?;
             }
             _ => {}
         }
@@ -961,10 +1006,24 @@ impl DtlsInner {
         &self,
         msg: HandshakeMessage,
         ctx: &mut HandshakeContext,
+        is_client: bool,
     ) -> Result<()> {
         let mut body = msg.body.clone();
         let certificate = CertificateMessage::decode(&mut body)?;
         let Some(leaf_certificate) = certificate.certificates.first() else {
+            // Non-WebRTC test clients (e.g. `openssl s_client` without `-cert`)
+            // respond to CertificateRequest with an empty certificate list when
+            // no expected_remote_fingerprint is configured. All WebRTC calls
+            // bind an SDP a=fingerprint (expected_remote_fingerprint == Some),
+            // which must fail closed on an empty Certificate.
+            if !is_client && ctx.expected_remote_fingerprint.is_none() {
+                debug!(
+                    "DTLS client sent empty Certificate and no remote fingerprint is expected; continuing without client auth"
+                );
+                return Ok(());
+            }
+            self.send_fatal_alert(ctx, ALERT_BAD_CERTIFICATE, is_client)
+                .await;
             *self.state.lock() = DtlsState::Failed;
             let _ = self.state_tx.send(DtlsState::Failed);
             return Err(dtls_err!(
@@ -974,9 +1033,11 @@ impl DtlsInner {
 
         // Compare the certificate hash to SDP before accepting any key material from it.
         let actual_fingerprint = fingerprint_from_der(leaf_certificate);
-        if let Some(expected_fingerprint) = &ctx.expected_remote_fingerprint
-            && &actual_fingerprint != expected_fingerprint
+        if let Some(expected_fingerprint) = ctx.expected_remote_fingerprint.clone()
+            && actual_fingerprint != expected_fingerprint
         {
+            self.send_fatal_alert(ctx, ALERT_BAD_CERTIFICATE, is_client)
+                .await;
             *self.state.lock() = DtlsState::Failed;
             let _ = self.state_tx.send(DtlsState::Failed);
             return Err(dtls_err!(
@@ -987,6 +1048,8 @@ impl DtlsInner {
         }
 
         if let Err(e) = certificate_public_key(leaf_certificate) {
+            self.send_fatal_alert(ctx, ALERT_BAD_CERTIFICATE, is_client)
+                .await;
             *self.state.lock() = DtlsState::Failed;
             let _ = self.state_tx.send(DtlsState::Failed);
             return Err(e);
@@ -995,24 +1058,135 @@ impl DtlsInner {
 
         Ok(())
     }
-    /// Send a plaintext fatal `handshake_failure` alert (epoch 0 — sent
-    /// before any keys exist). Best effort: the caller transitions to the
+
+    fn handle_certificate_request(
+        &self,
+        msg: HandshakeMessage,
+        ctx: &mut HandshakeContext,
+        is_client: bool,
+    ) -> Result<()> {
+        if !is_client {
+            return Ok(());
+        }
+        let mut body = msg.body.clone();
+        let req = CertificateRequest::decode(&mut body)?;
+        trace!(
+            certificate_types = ?req.certificate_types,
+            sig_algs = ?req.supported_signature_algorithms,
+            ca_count = req.certificate_authorities.len(),
+            "Received CertificateRequest"
+        );
+        ctx.certificate_requested = true;
+        Ok(())
+    }
+
+    async fn handle_certificate_verify(
+        &self,
+        msg: HandshakeMessage,
+        raw_msg: &[u8],
+        ctx: &mut HandshakeContext,
+        is_client: bool,
+    ) -> Result<()> {
+        if is_client {
+            return Ok(());
+        }
+
+        let mut body = msg.body.clone();
+        let cert_verify = match CertificateVerify::decode(&mut body) {
+            Ok(v) => v,
+            Err(e) => {
+                self.send_fatal_alert(ctx, ALERT_ILLEGAL_PARAMETER, is_client)
+                    .await;
+                *self.state.lock() = DtlsState::Failed;
+                let _ = self.state_tx.send(DtlsState::Failed);
+                return Err(e);
+            }
+        };
+
+        let Some(peer_certificate) = ctx.peer_certificate.as_deref() else {
+            self.send_fatal_alert(ctx, ALERT_HANDSHAKE_FAILURE, is_client)
+                .await;
+            *self.state.lock() = DtlsState::Failed;
+            let _ = self.state_tx.send(DtlsState::Failed);
+            return Err(dtls_err!(
+                "Received CertificateVerify without a client Certificate"
+            ));
+        };
+
+        // process_handshake_payload appends raw_msg before invoking this handler;
+        // RFC 5246 §7.4.8 signs all handshake messages *up to but not including*
+        // CertificateVerify itself.
+        let transcript_len = ctx.handshake_messages.len().saturating_sub(raw_msg.len());
+        let transcript = &ctx.handshake_messages[..transcript_len];
+
+        if let Err(e) =
+            verify_certificate_verify_signature(peer_certificate, transcript, &cert_verify)
+        {
+            self.send_fatal_alert(ctx, ALERT_DECRYPT_ERROR, is_client)
+                .await;
+            *self.state.lock() = DtlsState::Failed;
+            let _ = self.state_tx.send(DtlsState::Failed);
+            return Err(e);
+        }
+
+        trace!("Client CertificateVerify verified");
+        ctx.client_certificate_verified = true;
+        Ok(())
+    }
+
+    /// Send a fatal DTLS alert. Best effort: the caller transitions to the
     /// Failed state regardless of delivery.
-    async fn send_handshake_failure_alert(&self, ctx: &HandshakeContext) {
-        // Alert payload: [level=fatal(2), description=handshake_failure(40)]
-        let alert = vec![2u8, 40u8];
+    async fn send_fatal_alert(&self, ctx: &mut HandshakeContext, description: u8, is_client: bool) {
+        let alert = [ALERT_LEVEL_FATAL, description];
+        let payload = if ctx.epoch > 0 {
+            let Some(keys) = &ctx.session_keys else {
+                return;
+            };
+            let (key, iv) = if is_client {
+                (&keys.client_write_key, &keys.client_write_iv)
+            } else {
+                (&keys.server_write_key, &keys.server_write_iv)
+            };
+            let full_seq = ((ctx.epoch as u64) << 48) | ctx.sequence_number;
+            match encrypt_record(
+                ContentType::Alert,
+                ProtocolVersion::DTLS_1_2,
+                full_seq,
+                &alert,
+                key,
+                iv,
+            ) {
+                Ok(encrypted) => Bytes::from(encrypted),
+                Err(e) => {
+                    debug!("Failed to encrypt fatal alert ({description}): {e}");
+                    return;
+                }
+            }
+        } else {
+            Bytes::copy_from_slice(&alert)
+        };
+
         let record = DtlsRecord {
             content_type: ContentType::Alert,
             version: ProtocolVersion::DTLS_1_2,
-            epoch: 0,
+            epoch: ctx.epoch,
             sequence_number: ctx.sequence_number,
-            payload: Bytes::from(alert),
+            payload,
         };
+        ctx.sequence_number += 1;
         let mut buf = BytesMut::new();
         record.encode(&mut buf);
         if let Err(e) = self.conn.send(&buf).await {
-            debug!("Failed to send handshake_failure alert: {}", e);
+            debug!("Failed to send fatal alert ({description}): {e}");
         }
+    }
+
+    /// Send a plaintext fatal `handshake_failure` alert (epoch 0 — sent
+    /// before any keys exist). Best effort: the caller transitions to the
+    /// Failed state regardless of delivery.
+    async fn send_handshake_failure_alert(&self, ctx: &mut HandshakeContext) {
+        self.send_fatal_alert(ctx, ALERT_HANDSHAKE_FAILURE, false)
+            .await;
     }
 
     async fn handle_client_hello(
@@ -1276,6 +1450,40 @@ impl DtlsInner {
         )?);
         ctx.message_seq += 1;
 
+        // Send CertificateRequest (RFC 5763 §5 / RFC 5764 §4.1):
+        // DTLS-SRTP requires mutual certificate authentication bound to the
+        // SDP a=fingerprint values. Empty certificate_authorities lets peers
+        // (including browsers) present their ephemeral self-signed P-256 cert.
+        let cert_request = CertificateRequest {
+            certificate_types: vec![CLIENT_CERT_TYPE_ECDSA_SIGN],
+            supported_signature_algorithms: vec![(HASH_ALGO_SHA256, SIG_ALGO_ECDSA)],
+            certificate_authorities: vec![],
+        };
+        let mut body = BytesMut::new();
+        cert_request.encode(&mut body);
+
+        let handshake_msg = HandshakeMessage {
+            msg_type: HandshakeType::CertificateRequest,
+            total_length: body.len() as u32,
+            message_seq: ctx.message_seq,
+            fragment_offset: 0,
+            fragment_length: body.len() as u32,
+            body: body.freeze(),
+        };
+
+        let mut buf = BytesMut::new();
+        handshake_msg.encode(&mut buf);
+        ctx.handshake_messages.extend_from_slice(&buf);
+
+        flight_records.push(self.build_handshake_record(
+            handshake_msg,
+            ctx.epoch,
+            &mut ctx.sequence_number,
+            None,
+            is_client,
+        )?);
+        ctx.message_seq += 1;
+
         // Send ServerHelloDone
         let done_msg = ServerHelloDone {};
         let mut body = BytesMut::new();
@@ -1308,7 +1516,7 @@ impl DtlsInner {
         Ok(())
     }
 
-    fn handle_client_key_exchange(
+    async fn handle_client_key_exchange(
         &self,
         msg: HandshakeMessage,
         ctx: &mut HandshakeContext,
@@ -1321,6 +1529,16 @@ impl DtlsInner {
         if ctx.session_keys.is_some() {
             trace!("Session keys already derived, skipping ClientKeyExchange processing");
             return Ok(());
+        }
+
+        if ctx.expected_remote_fingerprint.is_some() && ctx.peer_certificate.is_none() {
+            self.send_fatal_alert(ctx, ALERT_HANDSHAKE_FAILURE, is_client)
+                .await;
+            *self.state.lock() = DtlsState::Failed;
+            let _ = self.state_tx.send(DtlsState::Failed);
+            return Err(dtls_err!(
+                "Received ClientKeyExchange without a client Certificate"
+            ));
         }
 
         trace!("Received ClientKeyExchange");
@@ -1416,6 +1634,21 @@ impl DtlsInner {
         };
 
         if !is_client {
+            // If a remote fingerprint was expected or the client presented a
+            // certificate, require proof of key ownership via CertificateVerify
+            // before accepting Finished (RFC 5763 §5 / RFC 5246 §7.4.8).
+            if (ctx.expected_remote_fingerprint.is_some() || ctx.peer_certificate.is_some())
+                && !ctx.client_certificate_verified
+            {
+                self.send_fatal_alert(ctx, ALERT_HANDSHAKE_FAILURE, is_client)
+                    .await;
+                *self.state.lock() = DtlsState::Failed;
+                let _ = self.state_tx.send(DtlsState::Failed);
+                return Err(dtls_err!(
+                    "Client Finished received without verified client CertificateVerify"
+                ));
+            }
+
             // Verify Client's Finished
             if let Some(keys) = &ctx.session_keys {
                 let expected_verify_data = calculate_verify_data(
@@ -1430,6 +1663,7 @@ impl DtlsInner {
                         expected_verify_data, finished.verify_data
                     );
                     *self.state.lock() = DtlsState::Failed;
+                    let _ = self.state_tx.send(DtlsState::Failed);
                     return Err(dtls_err!("Finished verification failed"));
                 } else {
                     trace!("Client Finished verified");
@@ -1745,18 +1979,53 @@ impl DtlsInner {
     async fn handle_server_hello_done(
         &self,
         ctx: &mut HandshakeContext,
+        certificate: &Certificate,
         is_client: bool,
     ) -> Result<()> {
-        if ctx.session_keys.is_some() {
+        if !is_client || ctx.session_keys.is_some() {
             return Ok(());
         }
 
-        if is_client && !ctx.server_key_exchange_verified {
+        if !ctx.server_key_exchange_verified {
             *self.state.lock() = DtlsState::Failed;
             let _ = self.state_tx.send(DtlsState::Failed);
             return Err(dtls_err!(
                 "DTLS server identity was not verified before ServerHelloDone"
             ));
+        }
+
+        let mut flight_records: Vec<Vec<u8>> = Vec::new();
+
+        // If the server sent CertificateRequest, present our client Certificate
+        // before ClientKeyExchange (RFC 5246 §7.4.6).
+        if ctx.certificate_requested {
+            let cert_msg = CertificateMessage {
+                certificates: certificate.certificate.clone(),
+            };
+            let mut body = BytesMut::new();
+            cert_msg.encode(&mut body);
+
+            let handshake_msg = HandshakeMessage {
+                msg_type: HandshakeType::Certificate,
+                total_length: body.len() as u32,
+                message_seq: ctx.message_seq,
+                fragment_offset: 0,
+                fragment_length: body.len() as u32,
+                body: body.freeze(),
+            };
+
+            let mut buf = BytesMut::new();
+            handshake_msg.encode(&mut buf);
+            ctx.handshake_messages.extend_from_slice(&buf);
+
+            flight_records.push(self.build_handshake_record(
+                handshake_msg,
+                ctx.epoch,
+                &mut ctx.sequence_number,
+                None,
+                is_client,
+            )?);
+            ctx.message_seq += 1;
         }
 
         // Send ClientKeyExchange
@@ -1785,16 +2054,18 @@ impl DtlsInner {
         // as part of the client's CCS+Finished flight and kept in
         // `last_flight_records`, so a lost CKE is recovered by retransmission
         // instead of stalling the handshake forever.
-        let client_key_exchange_record = self.build_handshake_record(
+        flight_records.push(self.build_handshake_record(
             handshake_msg,
             ctx.epoch,
             &mut ctx.sequence_number,
             None,
             is_client,
-        )?;
+        )?);
         ctx.message_seq += 1;
 
-        // Compute shared secret
+        // Compute shared secret and master secret.
+        // Per RFC 7627 §3, the EMS session_hash covers all handshake messages
+        // up to and including ClientKeyExchange (before CertificateVerify).
         let peer_key = if let Some(pk) = &ctx.peer_public_key {
             pk
         } else {
@@ -1852,11 +2123,44 @@ impl DtlsInner {
         ctx.session_crypto = Some(create_session_crypto(keys.clone())?);
         ctx.session_keys = Some(keys);
 
-        let mut flight_records: Vec<Vec<u8>> = Vec::new();
+        // If we sent a non-empty client Certificate, send CertificateVerify
+        // signing the handshake transcript through ClientKeyExchange (RFC 5246
+        // §7.4.8), then append CertificateVerify to the transcript for Finished.
+        if ctx.certificate_requested && !certificate.certificate.is_empty() {
+            let signing_key =
+                crypto::crypto().signing_key_from_pkcs8_der(&certificate.private_key_pkcs8)?;
+            let signature = signing_key.sign(&ctx.handshake_messages)?;
 
-        // ClientKeyExchange first (plaintext), then CCS, then Finished — the
-        // whole flight is retransmitted together.
-        flight_records.push(client_key_exchange_record);
+            let cert_verify = CertificateVerify {
+                hash_algo: HASH_ALGO_SHA256,
+                sig_algo: SIG_ALGO_ECDSA,
+                signature,
+            };
+            let mut body = BytesMut::new();
+            cert_verify.encode(&mut body);
+
+            let handshake_msg = HandshakeMessage {
+                msg_type: HandshakeType::CertificateVerify,
+                total_length: body.len() as u32,
+                message_seq: ctx.message_seq,
+                fragment_offset: 0,
+                fragment_length: body.len() as u32,
+                body: body.freeze(),
+            };
+
+            let mut buf = BytesMut::new();
+            handshake_msg.encode(&mut buf);
+            ctx.handshake_messages.extend_from_slice(&buf);
+
+            flight_records.push(self.build_handshake_record(
+                handshake_msg,
+                ctx.epoch,
+                &mut ctx.sequence_number,
+                None,
+                is_client,
+            )?);
+            ctx.message_seq += 1;
+        }
 
         // Send ChangeCipherSpec
         let record = DtlsRecord {
@@ -2404,6 +2708,12 @@ const MAX_FINAL_FLIGHT_RESENDS: u8 = 12;
 /// AES-128-GCM record layer).
 const SUPPORTED_CIPHER_SUITE: u16 = 0xC02B;
 
+const ALERT_LEVEL_FATAL: u8 = 2;
+const ALERT_HANDSHAKE_FAILURE: u8 = 40;
+const ALERT_BAD_CERTIFICATE: u8 = 42;
+const ALERT_ILLEGAL_PARAMETER: u8 = 47;
+const ALERT_DECRYPT_ERROR: u8 = 51;
+
 /// Pick the suite to echo in the ServerHello: this stack implements exactly
 /// one suite, so negotiation succeeds only when the client offered it.
 fn negotiate_cipher_suite(offered: &[u16]) -> Option<u16> {
@@ -2539,6 +2849,8 @@ struct HandshakeContext {
     srtp_profile: Option<u16>,
     expected_remote_fingerprint: Option<String>,
     server_key_exchange_verified: bool,
+    certificate_requested: bool,
+    client_certificate_verified: bool,
 }
 
 impl HandshakeContext {
@@ -2570,6 +2882,8 @@ impl HandshakeContext {
             srtp_profile: None,
             expected_remote_fingerprint,
             server_key_exchange_verified: false,
+            certificate_requested: false,
+            client_certificate_verified: false,
         })
     }
 }
