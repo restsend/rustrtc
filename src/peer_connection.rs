@@ -4122,6 +4122,13 @@ impl PeerConnection {
             }),
             section.and_then(Self::remote_ssrc_from_section),
         );
+        self.inner
+            .rtp_media_transports
+            .lock()
+            .insert(transceiver.id(), rtp_transport.clone());
+        self.attach_registered_observers(&rtp_transport);
+        self.sync_transport_send_gates();
+
         // DTLS registers itself on the IceConn before packets flow into it
         // (`start_dtls`); the other keying takes packets at once.
         let dtls_keying: Pin<Box<dyn Future<Output = ()> + Send>> =
@@ -4136,12 +4143,6 @@ impl PeerConnection {
                 ice_transport.set_data_receiver(ice_conn.clone()).await;
                 Box::pin(core::future::pending())
             };
-
-        self.inner
-            .rtp_media_transports
-            .lock()
-            .insert(transceiver.id(), rtp_transport.clone());
-        self.sync_transport_send_gates();
 
         let rtcp_loop = Self::create_rtcp_loop(
             rtp_transport.clone(),
@@ -10193,6 +10194,78 @@ mod tests {
             );
             crate::platform::task::sleep(core::time::Duration::from_millis(10)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn rtp_observer_sees_mid_call_added_non_bundle_video_transport() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::UdpSocket;
+
+        struct VideoPtCounter(Arc<AtomicUsize>);
+        impl RtpObserver for VideoPtCounter {
+            fn on_ingress(&self, packet: &crate::rtp::RtpPacket, _src: core::net::SocketAddr) {
+                if packet.header.payload_type == 96 {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let video_hits = Arc::new(AtomicUsize::new(0));
+        let cfg = RtcConfiguration::sip();
+        let pc = PeerConnection::new(cfg);
+        let observer: Arc<dyn RtpObserver> = Arc::new(VideoPtCounter(video_hits.clone()));
+        pc.add_observer(observer.clone());
+
+        // Start audio-only as answerer (non-BUNDLE SIP leg).
+        let audio_offer = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nc=IN IP4 127.0.0.1\r\n\
+            m=audio 5004 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n";
+        pc.set_remote_description(SessionDescription::parse(SdpType::Offer, audio_offer).unwrap())
+            .await
+            .unwrap();
+        let audio_answer = pc.create_answer().await.unwrap();
+        pc.set_local_description(audio_answer).unwrap();
+        pc.wait_for_rtp_transport_ready(core::time::Duration::from_secs(5))
+            .await
+            .expect("audio rtp transport");
+
+        // Mid-call re-INVITE adds non-BUNDLE video on a separate socket.
+        let video_offer = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nc=IN IP4 127.0.0.1\r\n\
+            m=audio 5004 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n\
+            m=video 5006 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=sendrecv\r\n";
+        pc.set_remote_description(SessionDescription::parse(SdpType::Offer, video_offer).unwrap())
+            .await
+            .unwrap();
+        let video_answer = pc.create_answer().await.unwrap();
+        let video_port: u16 = video_answer
+            .media_sections
+            .iter()
+            .find(|s| s.kind == MediaKind::Video)
+            .map(|s| s.port)
+            .expect("video port");
+        let ip: core::net::IpAddr = video_answer
+            .session
+            .connection
+            .as_deref()
+            .and_then(|c| c.split_whitespace().last())
+            .and_then(|h| h.parse().ok())
+            .unwrap_or(core::net::IpAddr::V4(core::net::Ipv4Addr::LOCALHOST));
+        pc.set_local_description(video_answer).unwrap();
+        assert!(video_port > 0);
+
+        // Send a video RTP packet (PT 96) to the newly created video transport.
+        let pkt: [u8; 16] = [0x80, 96, 0x00, 0x01, 0, 0, 0, 90, 0, 0, 0, 7, 0x65, 0x88, 0x84, 0x21];
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sock.send_to(&pkt, (ip, video_port)).await.unwrap();
+
+        let deadline = crate::platform::time::Instant::now() + core::time::Duration::from_secs(2);
+        while video_hits.load(Ordering::Relaxed) == 0 {
+            assert!(
+                crate::platform::time::Instant::now() < deadline,
+                "observer never attached to mid-call added non-BUNDLE video transport"
+            );
+            crate::platform::task::sleep(core::time::Duration::from_millis(10)).await;
+        }
+        pc.close();
     }
 
     #[tokio::test]
